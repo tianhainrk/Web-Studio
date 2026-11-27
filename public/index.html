@@ -293,9 +293,17 @@
           <option value="filter">🎛️ Lọc phim (7 nhóm Tiếng Việt)</option>
           <option value="new">🆕 Phim mới ra mắt</option>
         </select>
-        <input id="hgSearch" type="search" placeholder="Tìm tên phim Hongguo hoặc dán Series ID / link hongguoduanju...">
+        <input id="hgSearch" type="search" placeholder="Tìm tên phim (Tiếng Việt / Tiếng Trung) hoặc dán Series ID / link...">
+        <button id="hgTranslateSearchBtn" class="detail-secondary" type="button" title="Dịch từ khóa tiếng Việt sang tiếng Trung rồi tìm kiếm">🌐 Dịch → Trung</button>
         <button class="primary" id="hgSearchBtn">Tìm / Mở</button>
         <button id="hgRefresh" class="detail-secondary">Làm mới</button>
+      </div>
+      <div class="row" style="margin-top:8px;font-size:12.5px">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#b8f0c8">
+          <input id="hgAutoTranslateVi" type="checkbox" checked style="width:auto;accent-color:#2ed573">
+          Tự động dịch tiêu đề &amp; tóm tắt sang tiếng Việt
+        </label>
+        <small id="hgTranslateHint" class="muted"></small>
       </div>
 
       <div id="hgRankPanel" class="panel hidden" style="padding:14px 16px;margin:12px 0">

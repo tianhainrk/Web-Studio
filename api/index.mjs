@@ -116,6 +116,54 @@ export default async function handler(req,res){
         return send(res,200,{ok:false,persistent:false,reason:e.message});
       }
     }
+    if(p==="/translate"&&req.method==="POST"){
+      const body=await input(req);
+      const to=body.to==="zh-CN"?"zh-CN":"vi";
+      const rawList=Array.isArray(body.texts)?body.texts:typeof body.text==="string"?[body.text]:[];
+      const texts=rawList.slice(0,40).map(x=>String(x||"").slice(0,1200));
+      if(!texts.length)return send(res,200,{ok:true,translations:[]});
+      const SEP="\n@@SEP@@\n";
+      const joined=texts.join(SEP);
+      try{
+        const tUrl="https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl="+encodeURIComponent(to)+"&dt=t&q="+encodeURIComponent(joined);
+        const tr=await fetch(tUrl,{headers:{"User-Agent":"Mozilla/5.0"},signal:AbortSignal.timeout(10000)});
+        if(!tr.ok)throw Error("Translate HTTP "+tr.status);
+        const arr=await tr.json();
+        const full=Array.isArray(arr?.[0])?arr[0].map(seg=>seg?.[0]||"").join(""):"";
+        const parts=full.split(/\s*@@\s*SEP\s*@@\s*/i);
+        const translations=texts.map((orig,i)=>parts[i]?parts[i].trim():orig);
+        return send(res,200,{ok:true,to,translations});
+      }catch(e){
+        return send(res,200,{ok:false,error:e.message,translations:texts});
+      }
+    }
+    if(p==="/drive/upload-cover"&&req.method==="POST"){
+      const body=await input(req);
+      const folderId=String(body.folderId||"").trim();
+      const posterUrl=String(body.posterUrl||"").trim();
+      let accessToken=String(body.accessToken||"").trim();
+      if(accessToken.length<16){try{accessToken=await getGoogleAccessToken();}catch{}}
+      if(!/^[a-zA-Z0-9_-]{10,128}$/.test(folderId)||!/^https?:\/\//i.test(posterUrl)||accessToken.length<16)
+        return send(res,400,{error:"Thiếu thông tin thư mục, URL ảnh bìa hoặc token Drive"});
+      const imgRes=await fetch(posterUrl,{headers:{"User-Agent":"Mozilla/5.0",Referer:"https://hongguoduanju.com/"},signal:AbortSignal.timeout(15000)});
+      if(!imgRes.ok)return send(res,502,{error:"Không tải được ảnh bìa (HTTP "+imgRes.status+")"});
+      const buf=Buffer.from(await imgRes.arrayBuffer());
+      if(!buf.length||buf.length>15*1024*1024)return send(res,400,{error:"Kích thước ảnh bìa không hợp lệ"});
+      const ct=imgRes.headers.get("content-type")||"image/jpeg";
+      const ext=/png/i.test(ct)?"png":/webp/i.test(ct)?"webp":"jpg";
+      const initRes=await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name",{
+        method:"POST",
+        headers:{Authorization:"Bearer "+accessToken,"Content-Type":"application/json; charset=UTF-8","X-Upload-Content-Type":ct,"X-Upload-Content-Length":String(buf.length)},
+        body:JSON.stringify({name:"cover."+ext,parents:[folderId]}),
+        signal:AbortSignal.timeout(20000)
+      });
+      if(!initRes.ok)return send(res,502,{error:"Drive từ chối upload ảnh bìa (HTTP "+initRes.status+")"});
+      const loc=initRes.headers.get("Location");
+      const putRes=await fetch(loc,{method:"PUT",headers:{"Content-Type":ct,"Content-Length":String(buf.length)},body:buf,signal:AbortSignal.timeout(30000)});
+      if(!putRes.ok)return send(res,502,{error:"Lỗi ghi ảnh bìa lên Drive (HTTP "+putRes.status+")"});
+      const meta=await putRes.json().catch(()=>({}));
+      return send(res,200,{ok:true,file:meta,size:buf.length});
+    }
     if(p.startsWith("/reels/"))return reelsRoute(req,res,p.slice(6));
 
 

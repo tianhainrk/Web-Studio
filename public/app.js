@@ -573,7 +573,7 @@ function renderMovies() {
 
 async function openMovie(m) {
   selected = m;
-  ["catalog", "dramadownloader", "manager", "drive"].forEach(x => {
+  ["catalog", "dramadownloader", "hongguo", "manager", "drive"].forEach(x => {
     const node = $(x);
     if (node) node.classList.add("hidden");
   });
@@ -584,7 +584,9 @@ async function openMovie(m) {
     container: $("detail"),
     onDriveUpdated: () => updateDriveConnectionUI(),
     onBack: () => {
-      switchTab(lastActiveTab || (m.source === "dramabox" ? "dramadownloader" : "catalog"));
+      switchTab(
+        lastActiveTab || (m.source === "hongguo" ? "hongguo" : m.source === "dramabox" ? "dramadownloader" : "catalog")
+      );
     },
     onOpenManager: focusId => {
       switchTab("manager");
@@ -1032,11 +1034,32 @@ function hgPosterUrl(raw) {
   return raw || null;
 }
 
+const viTitleCache = new Map();
+async function translateHongguoCardsToVi() {
+  if (!$("hgAutoTranslateVi")?.checked) return;
+  const untranslated = hgState.movies.filter(m => m.title && !viTitleCache.has(m.title) && /[\u4e00-\u9fff]/.test(m.title));
+  if (!untranslated.length) return;
+  try {
+    const res = await api("/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: "vi", texts: untranslated.slice(0, 36).map(m => m.title) })
+    });
+    if (res?.ok && Array.isArray(res.translations)) {
+      untranslated.slice(0, 36).forEach((m, idx) => {
+        if (res.translations[idx]) viTitleCache.set(m.title, res.translations[idx]);
+      });
+      renderHongguoMovies();
+    }
+  } catch {}
+}
+
 function renderHongguoMovies() {
   const grid = $("hgMovies");
   if (!grid) return;
   grid.classList.toggle("ranked", hgState.feed === "rank");
   grid.replaceChildren();
+  const useVi = Boolean($("hgAutoTranslateVi")?.checked);
   for (const movie of hgState.movies) {
     const card = document.createElement("button");
     card.className = "movie";
@@ -1067,7 +1090,9 @@ function renderHongguoMovies() {
     const info = document.createElement("div");
     info.className = "info";
     const strong = document.createElement("strong");
-    strong.textContent = movie.title;
+    const viTitle = useVi ? viTitleCache.get(movie.title) : null;
+    strong.textContent = viTitle || movie.title;
+    if (viTitle && viTitle !== movie.title) strong.title = movie.title;
     const meta = document.createElement("small");
     const parts = [];
     if (movie.episodeCount) parts.push(`${movie.episodeCount} tập`);
@@ -1079,6 +1104,8 @@ function renderHongguoMovies() {
     card.onclick = () =>
       openMovie({
         ...movie,
+        title: viTitle || movie.title,
+        originalTitle: movie.title,
         source: "hongguo",
         platform: "hongguo",
         poster: movie.poster
@@ -1222,6 +1249,7 @@ async function loadHongguoCatalog(append = false) {
     hgState.hasMore = Boolean(data.hasMore);
 
     renderHongguoMovies();
+    void translateHongguoCardsToVi();
     if ($("hgStatus")) {
       $("hgStatus").textContent = `Hongguo · Đang hiển thị ${hgState.movies.length} phim${
         hgState.hasMore ? " · có thể tải thêm" : ""
@@ -1286,6 +1314,38 @@ if ($("hgFeed")) {
 if ($("hgRefresh")) $("hgRefresh").onclick = () => loadHongguoCatalog(false);
 if ($("hgLoadMore")) $("hgLoadMore").onclick = () => loadHongguoCatalog(true);
 if ($("hgSearchBtn")) $("hgSearchBtn").onclick = handleHongguoSearchOrOpen;
+if ($("hgTranslateSearchBtn")) {
+  $("hgTranslateSearchBtn").onclick = async () => {
+    const raw = ($("hgSearch")?.value || "").trim();
+    if (!raw) return;
+    $("hgTranslateSearchBtn").disabled = true;
+    try {
+      if ($("hgTranslateHint")) $("hgTranslateHint").textContent = "Đang dịch sang tiếng Trung...";
+      const res = await api("/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to: "zh-CN", texts: [raw] })
+      });
+      const zh = res?.translations?.[0] || raw;
+      $("hgSearch").value = zh;
+      if ($("hgTranslateHint")) $("hgTranslateHint").textContent = `Đã dịch: "${raw}" → "${zh}"`;
+      await handleHongguoSearchOrOpen();
+    } catch (e) {
+      if ($("hgTranslateHint")) $("hgTranslateHint").textContent = "Lỗi dịch: " + e.message;
+    } finally {
+      $("hgTranslateSearchBtn").disabled = false;
+    }
+  };
+}
+if ($("hgAutoTranslateVi")) {
+  const saved = localStorage.getItem("pws_auto_translate_vi");
+  if (saved !== null) $("hgAutoTranslateVi").checked = saved === "1";
+  $("hgAutoTranslateVi").onchange = () => {
+    localStorage.setItem("pws_auto_translate_vi", $("hgAutoTranslateVi").checked ? "1" : "0");
+    renderHongguoMovies();
+    if ($("hgAutoTranslateVi").checked) void translateHongguoCardsToVi();
+  };
+}
 if ($("hgSearch")) {
   $("hgSearch").addEventListener("keydown", e => {
     if (e.key === "Enter") {

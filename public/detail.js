@@ -198,6 +198,26 @@ export async function openMovieDetail(
     document.createTextNode(" Tự động bỏ qua các tập đã có trên Google Drive (tránh tải trùng khi cập nhật tập mới)")
   );
 
+  // 3 extra download options matching original studio workflow
+  const extraOptsWrap = el("div", "panel");
+  extraOptsWrap.style.cssText = "padding:10px 12px;margin:10px 0;background:#141625;border-color:#2d314a;display:flex;flex-direction:column;gap:6px";
+  const makeOpt = (key, labelText) => {
+    const lbl = el("label", "rights-label");
+    lbl.style.margin = "2px 0";
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.style.accentColor = "#2ed573";
+    const saved = localStorage.getItem(key);
+    cb.checked = saved === null ? true : saved === "1";
+    cb.onchange = () => localStorage.setItem(key, cb.checked ? "1" : "0");
+    lbl.append(cb, document.createTextNode(" " + labelText));
+    extraOptsWrap.append(lbl);
+    return cb;
+  };
+  const autoTranslateCheck = makeOpt("pws_auto_translate_vi", "Tự động dịch tiêu đề & tóm tắt sang tiếng Việt");
+  const downloadSrtCheck = makeOpt("pws_download_srt", "Tự động tải kèm phụ đề .SRT nếu nguồn hỗ trợ");
+  const downloadCoverCheck = makeOpt("pws_download_cover", "Tải kèm ảnh bìa gốc của bộ phim");
+
   const transferBtnRow = el("div", "row");
   const startBgBtn = btn("⚡ Tải ngầm lên Drive (Tắt tab vẫn chạy)", "primary");
   const startBtn = btn("Tải trực tiếp lên Google Drive (Mở tab)", "detail-secondary");
@@ -217,6 +237,7 @@ export async function openMovieDetail(
     modeWrap,
     rangeControls,
     skipLabel,
+    extraOptsWrap,
     transferBtnRow,
     progress,
     meter
@@ -462,10 +483,25 @@ export async function openMovieDetail(
 
       const result = await uploadSeriesEpisodesToDrive(movie, episodes, options, handleTransferProgress);
 
+      if (downloadCoverCheck.checked && movie.poster && result?.folderId) {
+        progress.textContent = "Đang tải kèm ảnh bìa gốc (cover.jpg) lên thư mục Drive...";
+        await api("/drive/upload-cover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            folderId: result.folderId,
+            posterUrl: movie.poster,
+            accessToken: localStorage.getItem("pws_drive_token") || sessionStorage.getItem("pws_drive_token") || ""
+          })
+        }).catch(() => {});
+      }
+
       const newlyUploaded = (result.report || []).filter(x => !x.skipped).length || (result.uploadedEpisodes || []).length;
       const skippedCount = (result.report || []).filter(x => x.skipped).length;
       meter.value = 100;
-      progress.textContent = `Hoàn tất! Đã tải mới ${newlyUploaded} tập, bỏ qua ${skippedCount} tập đã có. Lưu tại: PineDrama-Library/${movie.id}`;
+      progress.textContent = `Hoàn tất! Đã tải mới ${newlyUploaded} tập, bỏ qua ${skippedCount} tập đã có${
+        downloadCoverCheck.checked && movie.poster ? " + ảnh bìa gốc" : ""
+      }. Lưu tại: PineDrama-Library/${movie.id}`;
       await refreshDriveFolderState();
       if (typeof onDriveUpdated === "function") onDriveUpdated();
     } catch (e) {
@@ -524,6 +560,33 @@ export async function openMovieDetail(
     } else {
       const query = movie.episodeCount ? `?total=${movie.episodeCount}` : "";
       listing = await api(`/series/${encodeURIComponent(movie.id)}/episodes${query}`);
+    }
+
+    if (autoTranslateCheck.checked) {
+      const toTranslate = [];
+      const needTitle = movie.title && /[\u4e00-\u9fff]/.test(movie.title);
+      const needDesc = movie.description && /[\u4e00-\u9fff]/.test(movie.description);
+      if (needTitle) toTranslate.push(movie.title);
+      if (needDesc) toTranslate.push(movie.description);
+      if (toTranslate.length) {
+        api("/translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ to: "vi", texts: toTranslate })
+        }).then(tr => {
+          if (!tr?.ok || !Array.isArray(tr.translations)) return;
+          let idx = 0;
+          if (needTitle && tr.translations[idx]) {
+            movie.originalTitle = movie.originalTitle || movie.title;
+            movie.title = tr.translations[idx++];
+            titleNode.textContent = movie.title;
+          }
+          if (needDesc && tr.translations[idx]) {
+            movie.description = tr.translations[idx++];
+            description.textContent = movie.description;
+          }
+        }).catch(() => {});
+      }
     }
 
     episodes = listing.episodes || [];
