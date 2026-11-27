@@ -656,6 +656,7 @@ export async function attachToBackgroundTransferJob(jobId, options = {}, onStatu
         total: job.totalSelected || 1,
         percent: job.episodePercent || 0,
         phase: job.phase || job.status,
+        message: job.message || "",
         folderId: job.folderId,
         folderUrl: job.folderUrl,
         uploadedEpisodes: job.uploadedEpisodes || [],
@@ -736,12 +737,14 @@ export async function uploadSeriesEpisodesToDrive(series, episodes, options = {}
           mode: options.mode || "all",
           fromEpisode: options.fromEpisode,
           toEpisode: options.toEpisode,
-          skipExisting
+          skipExisting,
+          downloadCover: options.downloadCover !== false
         }
       })
     });
     if (!startRes.ok) {
-      throw Error("Không thể khởi động tải nền (HTTP " + startRes.status + "). Kiểm tra tác vụ server trước khi thử lại.");
+      const errData = await startRes.json().catch(() => ({}));
+      throw Error(errData.error || "Không thể khởi động tải nền (HTTP " + startRes.status + "). Kiểm tra tác vụ server trước khi thử lại.");
     }
     const startData = await startRes.json().catch(() => ({}));
     const jobId = backgroundJobId(startData);

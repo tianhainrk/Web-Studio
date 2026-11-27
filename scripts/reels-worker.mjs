@@ -95,5 +95,11 @@ export async function main(){
   }
   console.log("reels worker jobs",processed,"failed",failed,"elapsed_ms",Date.now()-started);
   if(processed===batchLimit)console.log("reels worker reached per-run batch limit; next invocation will continue queue");
+  try{
+    const {processDriveTransferQueue}=await import("./drive-transfer-worker.mjs");
+    await processDriveTransferQueue();
+  }catch(err){
+    console.error("drive-transfer-worker:",String(err?.message||err).slice(0,220));
+  }
 }
 if(import.meta.url===new URL("file://"+process.argv[1]).href)main().catch(e=>{console.error(e);process.exitCode=1;});

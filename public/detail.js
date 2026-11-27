@@ -336,16 +336,22 @@ export async function openMovieDetail(
       uploadedSet.add(info.episode);
       markUploadedButtons();
     }
+    if (info.phase === "queued" || info.phase === "preparing") {
+      progress.textContent = info.message || "⚡ Worker đang khởi động tải ngầm lên Google Drive (có thể tắt tab)...";
+      return;
+    }
     const phaseText =
       info.phase === "existing"
         ? "đã có sẵn trên Drive (bỏ qua)"
         : info.phase === "done"
           ? "đã tải xong lên Drive ✓"
-          : `đang tải ngầm lên Drive (${part}%)`;
+          : info.background
+            ? `đang tải ngầm lên Drive (${part}%)`
+            : `đang tải lên Drive (${part}%)`;
     progress.textContent = `[${done + 1}/${total}] Tập ${info.episode} (EP${String(info.episode).padStart(
       3,
       "0"
-    )}.mp4): ${phaseText} (Vẫn tiếp tục khi thoát trang)`;
+    )}.mp4): ${phaseText}${info.background ? " (Tắt tab vẫn tiếp tục)" : ""}`;
   };
 
   // Reconnect to any active server background transfer job for this series
@@ -454,6 +460,7 @@ export async function openMovieDetail(
       fromEpisode: Number(fromInput.value),
       toEpisode: Number(toInput.value),
       skipExisting: skipCheck.checked,
+      downloadCover: downloadCoverCheck.checked,
       useBackgroundServer: Boolean(useBackgroundServer)
     };
     let previewSelected;

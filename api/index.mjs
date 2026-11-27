@@ -47,7 +47,12 @@ async function dispatchDriveTransferWorker(){
   if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo))return {dispatched:false,reason:"bad_repo"};
   const url="https://api.github.com/repos/"+repo+"/actions/workflows/drive-transfer-worker.yml/dispatches";
   const resp=await fetch(url,{method:"POST",headers:{Authorization:"Bearer "+token,Accept:"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json","User-Agent":"AnpiDrama-Transfer-Worker"},body:JSON.stringify({ref:"main"}),redirect:"error",signal:AbortSignal.timeout(12000)});
-  return {dispatched:resp.status===204,status:resp.status};
+  if(resp.status===204)return {dispatched:true,workflow:"drive-transfer-worker.yml"};
+  if(resp.status===404){
+    const fallback=await dispatchReelsWorker().catch(err=>({dispatched:false,error:err?.message||String(err)}));
+    return {...fallback,workflow:"reels-worker.yml"};
+  }
+  return {dispatched:false,status:resp.status};
 }
 async function input(req){let chunks=[],total=0;for await(const c of req){total+=c.length;if(total>524288)throw Error("Body too large");chunks.push(c)}return JSON.parse(Buffer.concat(chunks).toString("utf8")||"{}")}
 function id(s){return /^[1-9]\d{0,18}$/.test(s||"")&&BigInt(s)<=9223372036854775807n}
@@ -595,12 +600,17 @@ export default async function handler(req,res){
       }
 
       // On Vercel (or when persistent GitHub Actions worker is configured), persist job to Drive queue and dispatch worker!
-      if(process.env.GITHUB_REELS_WORKFLOW_TOKEN){
-        const q=await readPersistentTransferQueue(accessToken);
+      if(process.env.VERCEL||process.env.GITHUB_REELS_WORKFLOW_TOKEN){
+        let workerToken="";
+        try{workerToken=await getGoogleAccessToken();}catch{}
+        if(workerToken.length<16){
+          return send(res,400,{error:"Để tải ngầm khi tắt web, hãy vào tab Google Drive và nhấn '⭐ Liên kết Google Drive vĩnh viễn' một lần duy nhất trước khi tải ngầm."});
+        }
+        const q=await readPersistentTransferQueue(workerToken);
         const existing=(q.jobs||[]).find(j=>String(j.seriesId)===seriesId&&(j.status==="queued"||j.status==="running"));
         if(existing){
-          await dispatchDriveTransferWorker().catch(()=>{});
-          return send(res,200,{ok:true,job:existing,mode:"worker"});
+          const disp=await dispatchDriveTransferWorker().catch(()=>({dispatched:false}));
+          return send(res,200,{ok:true,job:existing,mode:"worker",dispatched:Boolean(disp.dispatched)});
         }
         const mode=options.mode==="range"?"range":"all";
         const fromEp=mode==="range"?Number(options.fromEpisode||1):1;
@@ -617,6 +627,7 @@ export default async function handler(req,res){
           fromEpisode:fromEp,
           toEpisode:toEp,
           skipExisting:options.skipExisting!==false,
+          downloadCover:options.downloadCover!==false,
           status:"queued",
           phase:"queued",
           currentEpisode:fromEp,
@@ -627,15 +638,19 @@ export default async function handler(req,res){
           uploadedEpisodes:[],
           newlyUploadedCount:0,
           skippedCount:0,
-          message:"Đã đưa vào hàng đợi Worker chạy ngầm (bạn có thể tắt tab, phim vẫn tiếp tục tải lên Google Drive)...",
+          message:"⚡ Đã đưa vào hàng đợi Worker tải ngầm. Bạn có thể tắt trình duyệt, phim vẫn tự động tải lên Google Drive!",
           error:null,
           startedAt:new Date().toISOString(),
           updatedAt:new Date().toISOString()
         };
         q.jobs.unshift(job);
-        await writePersistentTransferQueue(accessToken,q.jobs,q.fileId,q.rootId);
+        await writePersistentTransferQueue(workerToken,q.jobs,q.fileId,q.rootId);
         const disp=await dispatchDriveTransferWorker().catch(()=>({dispatched:false}));
-        return send(res,200,{ok:true,job,mode:"worker",dispatched:disp.dispatched});
+        if(!disp.dispatched){
+          job.message="⏳ Đã lưu vào hàng đợi tải ngầm trên Drive. Worker định kỳ (mỗi 5 phút) sẽ tự động tải lên Google Drive kể cả khi bạn tắt web.";
+          await writePersistentTransferQueue(workerToken,q.jobs,q.fileId,q.rootId).catch(()=>{});
+        }
+        return send(res,200,{ok:true,job,mode:"worker",dispatched:Boolean(disp.dispatched)});
       }
 
       let allEpisodes=[];

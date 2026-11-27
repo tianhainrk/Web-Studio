@@ -136,11 +136,15 @@ async function pollBackgroundTransfers() {
     const jobTitle = job.title || job.seriesTitle || `Phim #${job.seriesId}`;
     const jobIdVal = job.jobId || job.id;
     const pctVal = job.episodePercent ?? job.currentPercent ?? 0;
+    const isQueued = job.status === "queued" || job.phase === "queued";
+    const srcTag = String(job.source || "").toUpperCase();
     left.innerHTML =
-      `<strong style="color:#81e69b">⚡ Đang tải ngầm lên Google Drive (${active.length} tiến trình):</strong> ` +
-      `<span><b>${jobTitle}</b> (ID: <code>${job.seriesId}</code>) · ` +
-      `Tập ${job.currentEpisode || 1} (EP${epNum}.mp4) [${(job.currentIndex || 0) + 1}/${job.totalSelected || 1}] · ${pctVal}%</span> ` +
-      `<small class="muted">(Tự động duy trì khi thoát trang web)</small>`;
+      `<strong style="color:#81e69b">${isQueued ? "⏳ Đang chờ Worker tải ngầm" : "⚡ Đang tải ngầm lên Google Drive"} (${active.length} tiến trình):</strong> ` +
+      `<span>${srcTag ? `[${srcTag}] ` : ""}<b>${jobTitle}</b> (ID: <code>${job.seriesId}</code>) · ` +
+      (isQueued
+        ? `Đang khởi chạy Worker cho ${job.totalSelected || "?"} tập</span> `
+        : `Tập ${job.currentEpisode || 1} (EP${epNum}.mp4) [${(job.currentIndex || 0) + 1}/${job.totalSelected || 1}] · ${pctVal}%</span> `) +
+      `<small class="muted">(Tắt tab vẫn tự động tải lên Drive)</small>`;
 
     const right = document.createElement("div");
     right.className = "row";
@@ -1526,9 +1530,13 @@ function renderDriveManager() {
     const controls = document.createElement("div");
     controls.className = "manager-controls";
 
+    const dlAllBgBtn = document.createElement("button");
+    dlAllBgBtn.className = "btn-sm primary";
+    dlAllBgBtn.textContent = `⚡ Tải ngầm toàn bộ (1 → ${totalEp || "Hết"})`;
+
     const dlAllBtn = document.createElement("button");
-    dlAllBtn.className = "btn-sm primary";
-    dlAllBtn.textContent = `Tải toàn bộ (1 → ${totalEp || "Hết"})`;
+    dlAllBtn.className = "btn-sm detail-secondary";
+    dlAllBtn.textContent = `Tải trực tiếp (Mở tab)`;
 
     const rangeBox = document.createElement("div");
     rangeBox.className = "manager-range-box";
@@ -1576,9 +1584,10 @@ function renderDriveManager() {
     const filesDrawer = document.createElement("div");
     filesDrawer.className = "manager-files hidden";
 
-    controls.append(dlAllBtn, rangeBox, checkUpdateBtn, openDetailBtn, toggleFilesBtn, deleteBtn);
+    controls.append(dlAllBgBtn, dlAllBtn, rangeBox, checkUpdateBtn, openDetailBtn, toggleFilesBtn, deleteBtn);
 
-    const runManagerTransfer = async (mode, fromEpisode, toEpisode) => {
+    const runManagerTransfer = async (mode, fromEpisode, toEpisode, useBackgroundServer = false) => {
+      dlAllBgBtn.disabled = true;
       dlAllBtn.disabled = true;
       dlRangeBtn.disabled = true;
       checkUpdateBtn.disabled = true;
@@ -1600,32 +1609,40 @@ function renderDriveManager() {
         const res = await uploadSeriesEpisodesToDrive(
           item,
           episodes,
-          { mode, fromEpisode, toEpisode, skipExisting: true },
+          { mode, fromEpisode, toEpisode, skipExisting: true, useBackgroundServer },
           info => {
+            if (info.phase === "queued" || info.phase === "preparing") {
+              cardStatus.textContent = info.message || "⚡ Worker đang khởi chạy tải ngầm (có thể tắt tab)...";
+              return;
+            }
             const pText =
               info.phase === "existing"
                 ? "đã có trên Drive (bỏ qua)"
                 : info.phase === "done"
                   ? "hoàn tất ✓"
-                  : `đang tải ngầm lên Drive (${info.percent}%)`;
+                  : info.background
+                    ? `đang tải ngầm lên Drive (${info.percent}%)`
+                    : `đang tải lên Drive (${info.percent}%)`;
             cardStatus.textContent = `[${info.index + 1}/${info.total}] Tập ${info.episode}: ${pText}`;
           }
         );
-        const addedCount = res.report.filter(r => !r.skipped).length;
-        const skippedCount = res.report.filter(r => r.skipped).length;
+        const addedCount = (res.report || []).filter(r => !r.skipped).length || (res.uploadedEpisodes || []).length;
+        const skippedCount = (res.report || []).filter(r => r.skipped).length;
         cardStatus.textContent = `Hoàn tất! Tải mới ${addedCount} tập, bỏ qua ${skippedCount} tập đã có trong thư mục ID ${item.id}.`;
         await loadDriveManager();
       } catch (e) {
         cardStatus.textContent = "Lỗi tải: " + e.message;
       } finally {
+        dlAllBgBtn.disabled = false;
         dlAllBtn.disabled = false;
         dlRangeBtn.disabled = false;
         checkUpdateBtn.disabled = false;
       }
     };
 
-    dlAllBtn.onclick = () => runManagerTransfer("all", 1, item.episodeCount || 1);
-    dlRangeBtn.onclick = () => runManagerTransfer("range", Number(fromIn.value), Number(toIn.value));
+    dlAllBgBtn.onclick = () => runManagerTransfer("all", 1, item.episodeCount || 1, true);
+    dlAllBtn.onclick = () => runManagerTransfer("all", 1, item.episodeCount || 1, false);
+    dlRangeBtn.onclick = () => runManagerTransfer("range", Number(fromIn.value), Number(toIn.value), true);
 
     checkUpdateBtn.onclick = async () => {
       checkUpdateBtn.disabled = true;
