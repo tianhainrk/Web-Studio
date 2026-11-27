@@ -1029,8 +1029,7 @@ const hgState = {
 };
 
 function hgPosterUrl(raw) {
-  if (!raw) return null;
-  return `/api/hongguo/img?url=${encodeURIComponent(raw)}`;
+  return raw || null;
 }
 
 function renderHongguoMovies() {
@@ -1054,6 +1053,13 @@ function renderHongguoMovies() {
       img.src = hgPosterUrl(movie.poster);
       img.alt = movie.title;
       img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.onerror = () => {
+        if (!img.dataset.proxied) {
+          img.dataset.proxied = "1";
+          img.src = `/api/hongguo/img?url=${encodeURIComponent(movie.poster)}`;
+        }
+      };
       cover.append(img);
     } else {
       cover.textContent = "🎬";
@@ -1181,9 +1187,12 @@ async function loadHongguoCatalog(append = false) {
     } else if (hgState.feed === "rank") {
       if (hgState.rankContent) params.set("content", hgState.rankContent);
       if (hgState.rankBoard) params.set("board", hgState.rankBoard);
-      if (append && hgState.cursor) params.set("cursor", hgState.cursor);
-    } else if (hgState.feed === "filter") {
-      params.set("filters", JSON.stringify(hgState.filters));
+      if (append) {
+        params.set("offset", String(hgState.nextOffset || 0));
+        if (hgState.sessionId) params.set("sessionId", hgState.sessionId);
+      }
+    } else if (hgState.feed === "filter" || hgState.feed === "discover" || hgState.feed === "new") {
+      if (hgState.feed === "filter") params.set("filters", JSON.stringify(hgState.filters));
       if (append) {
         params.set("offset", String(hgState.nextOffset || 0));
         if (hgState.sessionId) params.set("sessionId", hgState.sessionId);

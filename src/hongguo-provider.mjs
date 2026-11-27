@@ -318,7 +318,7 @@ function xmxor(data, key) {
   return enc;
 }
 
-function signedLandpageRequest(payload) {
+function signedMetadataRequest(apiPath, queryValues = {}, payload = null) {
   const localId = () => String(1000000000000000n + BigInt("0x" + crypto.randomBytes(6).toString("hex")));
   const device = {
     ac: "wifi", channel: "update_64", aid: "8662", app_name: "novelread",
@@ -329,20 +329,20 @@ function signedLandpageRequest(payload) {
     compliance_status: "0", need_personal_recommend: "1", player_so_load: "1", is_android_pad_screen: "0",
     iid: localId(), device_id: localId()
   };
-  const body = Buffer.from(JSON.stringify(payload));
-  const bodyMd5 = crypto.createHash("md5").update(body).digest();
+  const body = payload === null ? null : Buffer.from(JSON.stringify(payload));
+  const bodyMd5 = body ? crypto.createHash("md5").update(body).digest() : Buffer.alloc(16);
   const khronos = Math.floor(Date.now() / 1000);
   const ticketBase = Date.now();
   const enc = s => encodeURIComponent(String(s)).replace(/[!'()]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
   let query = "", url = "", requestTicket = ticketBase;
   for (let n = 0; n < 128; n++) {
     requestTicket = ticketBase + n;
-    query = Object.entries({ ...device, ts: String(khronos), _rticket: String(requestTicket) })
+    query = Object.entries({ ...queryValues, ...device, ts: String(khronos), _rticket: String(requestTicket) })
       .map(([k, v]) => `${enc(k)}=${enc(v)}`).join("&");
     const iv = getIv(getIv(getIv(0x20230928, sm3(query)), bodyMd5), le32(khronos));
     const low = iv & 15;
     if (low - (((low * 171) >> 9) * 3) === 0) {
-      url = `https://api5-normal-sinfonlineb.fqnovel.com/reading/distribution/category/landpage/v/?${query}`;
+      url = `https://api5-normal-sinfonlineb.fqnovel.com${apiPath}?${query}`;
       break;
     }
   }
@@ -387,7 +387,6 @@ function signedLandpageRequest(payload) {
   for (let i = 0; i < 20; i += 4) prefix.writeUInt32LE(u32(ver.readUInt32LE(i) ^ khronos), i);
   const medusa = Buffer.concat([prefix, Buffer.from([rand & 255, (rand >> 8) & 255, 0, 1]), encrypted]).toString("base64");
 
-  // Helios
   const hRand = crypto.randomBytes(4).readUInt32LE();
   const hAscii = Buffer.from(crypto.createHash("md5").update(Buffer.concat([le32(hRand), Buffer.from("8662")])).digest("hex"), "ascii");
   const hWords = Array.from({ length: 4 }, (_, i) => hAscii.readBigUInt64LE(i * 8));
@@ -410,9 +409,8 @@ function signedLandpageRequest(payload) {
   }
   const helios = Buffer.concat([le32(hRand), ...hOut]).toString("base64");
 
-  // X-Gorgon
   const gRand = crypto.randomBytes(2).readUInt16LE();
-  const gIn = Buffer.concat([crypto.createHash("md5").update(query).digest().subarray(0, 4), bodyMd5.subarray(0, 4), Buffer.alloc(4), le32(67503104), be32(khronos)]);
+  const gIn = Buffer.concat([crypto.createHash("md5").update(query).digest().subarray(0, 4), body ? bodyMd5.subarray(0, 4) : Buffer.alloc(4), Buffer.alloc(4), le32(67503104), be32(khronos)]);
   const gKey = [0x4a, 0x40, 0x16, (gRand >> 8) & 255, 0x47, 0x6c, 0x01, gRand & 255];
   const s = Array.from({ length: 256 }, (_, i) => i);
   for (let i = 0, j = 0; i < 256; i++) { j = (j + s[i] + gKey[i % 8]) & 255; s[i] = s[j]; }
@@ -426,30 +424,29 @@ function signedLandpageRequest(payload) {
   }
   const gorgon = Buffer.concat([Buffer.from("8404", "hex"), Buffer.from([gRand & 255, (gRand >> 8) & 255, 0x40, 0x01]), gOut]).toString("hex");
 
-  return {
-    url,
-    body,
-    headers: {
-      "User-Agent": VIDEO_UA.replace("74332", "73532"),
-      Accept: "application/json",
-      "Accept-Encoding": "identity",
-      "Content-Type": "application/json; charset=utf-8",
-      "x-xs-from-web": "0",
-      "sdk-version": "2",
-      "x-ss-dp": "8662",
-      "x-tt-store-region": "cn",
-      "x-tt-store-region-src": "did",
-      "x-ss-req-ticket": String(requestTicket),
-      "x-khronos": String(khronos),
-      "x-ss-stub": bodyMd5.toString("hex").toUpperCase(),
-      "x-gorgon": gorgon,
-      "x-ladon": be32(khronos).toString("base64"),
-      "x-argus": le32(khronos).toString("base64"),
-      "x-helios": helios,
-      "x-medusa": medusa,
-      "x-tt-dt": ""
-    }
+  const headers = {
+    "User-Agent": VIDEO_UA.replace("74332", "73532"),
+    Accept: "application/json",
+    "Accept-Encoding": "identity",
+    "x-xs-from-web": "0",
+    "sdk-version": "2",
+    "x-ss-dp": "8662",
+    "x-tt-store-region": "cn",
+    "x-tt-store-region-src": "did",
+    "x-ss-req-ticket": String(requestTicket),
+    "x-khronos": String(khronos),
+    "x-gorgon": gorgon,
+    "x-ladon": be32(khronos).toString("base64"),
+    "x-argus": le32(khronos).toString("base64"),
+    "x-helios": helios,
+    "x-medusa": medusa,
+    "x-tt-dt": ""
   };
+  if (body) {
+    headers["Content-Type"] = "application/json; charset=utf-8";
+    headers["x-ss-stub"] = bodyMd5.toString("hex").toUpperCase();
+  }
+  return { url, body, headers };
 }
 
 // ---------- openhongguo WASM Client ----------
@@ -1051,19 +1048,75 @@ function normalizeMovie(item, extra = {}) {
 }
 
 let filterPanelCache = null;
+const catalogCache = new Map();
+
+function readCatalogCache(key) {
+  const hit = catalogCache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.data;
+  catalogCache.delete(key);
+  return null;
+}
+function writeCatalogCache(key, data, ttlMs = 120_000) {
+  catalogCache.set(key, { data, expires: Date.now() + ttlMs });
+  if (catalogCache.size > 64) catalogCache.delete(catalogCache.keys().next().value);
+}
+
+async function fetchLandpagePureJs({ filters = {}, offset = 0, sessionId = "", needPanel = false } = {}) {
+  const genre = String(filters.genre || "");
+  const reqScene = genre === "comic_series" ? "comic_series" : genre === "ai_series" ? "ai_series" : "default";
+  const off = Number(offset) > 0 ? Number(offset) : 0;
+  const body = {
+    filter_ids: "",
+    req_scene: reqScene,
+    offset: off,
+    need_selector_panel: Boolean(needPanel),
+    limit: 18,
+    select_items: {
+      genre: genre ? [genre] : [],
+      sort: filters.sort ? [String(filters.sort)] : [],
+      category_dim_theme: filters.category_dim_theme ? [String(filters.category_dim_theme)] : [],
+      category_dim_role: filters.category_dim_role ? [String(filters.category_dim_role)] : [],
+      category_dim_epoch: filters.category_dim_epoch ? [String(filters.category_dim_epoch)] : [],
+      gender: filters.gender !== undefined && filters.gender !== "" ? [String(filters.gender)] : [],
+      online_time: filters.online_time ? [String(filters.online_time)] : [],
+      creation_status: []
+    },
+    session_id: String(sessionId || ""),
+    req_type: off === 0 ? "default" : "only_content",
+    client_req_type: 3
+  };
+  const signed = signedMetadataRequest("/reading/distribution/category/landpage/v/", {}, body);
+  const res = await fetch(signed.url, {
+    method: "POST",
+    headers: signed.headers,
+    body: signed.body,
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!res.ok) throw new Error(`Hongguo landpage HTTP ${res.status}`);
+  const rawText = await res.text();
+  const safeJson = rawText.replace(/("(?:series_id|vid)"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
+  const payload = JSON.parse(safeJson);
+  if (Number(payload?.code) !== 0) throw new Error("Danh mục Hongguo tạm không khả dụng");
+  return payload.data || {};
+}
+
 export async function getHongguoFilters() {
   if (filterPanelCache && filterPanelCache.expires > Date.now()) return filterPanelCache.data;
-  const client = await getOhgClient();
-  const raw = await client.shortFilterPanel("");
-  const dims = (Array.isArray(raw) ? raw : []).map(dim => {
-    const meta = DIM_LABELS_VI[dim.key] || { label: dim.name, all: dim.name };
-    return {
-      key: dim.key,
-      label: meta.label,
-      allLabel: meta.all,
-      options: (dim.options || []).map(o => ({ value: String(o.value), label: translateOption(o.name), rawName: o.name }))
-    };
-  });
+  // Pure-JS landpage request: zero WASM cold start, zero device_register round-trip!
+  const data = await fetchLandpagePureJs({ filters: { genre: "short_play" }, needPanel: true });
+  const rows = Array.isArray(data.selector_rows) ? data.selector_rows : [];
+  const dims = rows.map(row => {
+    const key = String(row.type || "");
+    const meta = DIM_LABELS_VI[key] || { label: row.name || key, all: row.name || key };
+    const opts = [];
+    for (const item of row.items || []) {
+      const val = String(item?.selector_item_id || "");
+      const name = String(item?.show_name || "").trim();
+      if (!val || !name || val === "all" || name.startsWith("全部")) continue;
+      opts.push({ value: val, label: translateOption(name), rawName: name });
+    }
+    return { key, label: meta.label, allLabel: meta.all, options: opts };
+  }).filter(d => d.key && d.options.length);
   filterPanelCache = { data: dims, expires: Date.now() + 10 * 60_000 };
   return dims;
 }
@@ -1078,81 +1131,19 @@ export async function discoverHongguoLibrary({
   sessionId = "",
   query = ""
 } = {}) {
-  const client = await getOhgClient();
+  // Fast pure-JS paths (zero WASM load, zero device_register) for discover, new, filter, rank!
+  if (feed === "discover" || feed === "new" || feed === "filter") {
+    const effectiveFilters =
+      feed === "discover"
+        ? { genre: "short_play", sort: "hot_score" }
+        : feed === "new"
+          ? { genre: "short_play", sort: "online_time", online_time: "days_7" }
+          : filters;
+    const cacheKey = `${feed}:${JSON.stringify(effectiveFilters)}:${offset}:${sessionId}`;
+    const cached = readCatalogCache(cacheKey);
+    if (cached) return cached;
 
-  if (feed === "search") {
-    const q = String(query || "").trim();
-    if (!q) return { movies: [], hasMore: false, nextCursor: "" };
-    const res = await client.search(q, cursor ? { cursor } : {});
-    return {
-      movies: (res?.items || []).map(x => normalizeMovie(x)).filter(x => /^\d{6,30}$/.test(x.id)),
-      hasMore: Boolean(res?.has_more),
-      nextCursor: res?.cursor || ""
-    };
-  }
-
-  if (feed === "rank") {
-    const q = {};
-    if (content) q.content = content;
-    if (board) q.board = board;
-    if (cursor) q.cursor = cursor;
-    const res = await client.shortRank(q);
-    const contents = (res?.contents || []).map(c => ({
-      id: c.id,
-      label: RANK_CONTENT_VI[c.id] || c.name,
-      selected: Boolean(c.selected),
-      boards: (c.boards || []).map(b => ({ id: b.id, label: RANK_BOARD_VI[b.name] || b.name, selected: Boolean(b.selected) }))
-    }));
-    const movies = (res?.items || [])
-      .map((item, idx) =>
-        normalizeMovie(item, {
-          rankNumber: Number(item.rank || item.position || idx + 1),
-          scoreText: translateScore(item.score || "")
-        })
-      )
-      .filter(x => /^\d{6,30}$/.test(x.id));
-    return {
-      movies,
-      contents,
-      content: res?.content || content || "all",
-      board: res?.board || board || "",
-      hasMore: Boolean(res?.has_more),
-      nextCursor: res?.cursor || ""
-    };
-  }
-
-  if (feed === "filter") {
-    const genre = String(filters.genre || "");
-    const reqScene = genre === "comic_series" ? "comic_series" : genre === "ai_series" ? "ai_series" : "default";
-    const off = Number(offset) > 0 ? Number(offset) : 0;
-    const body = {
-      filter_ids: "",
-      req_scene: reqScene,
-      offset: off,
-      need_selector_panel: false,
-      limit: 18,
-      select_items: {
-        genre: genre ? [genre] : [],
-        sort: filters.sort ? [String(filters.sort)] : [],
-        category_dim_theme: filters.category_dim_theme ? [String(filters.category_dim_theme)] : [],
-        category_dim_role: filters.category_dim_role ? [String(filters.category_dim_role)] : [],
-        category_dim_epoch: filters.category_dim_epoch ? [String(filters.category_dim_epoch)] : [],
-        gender: filters.gender !== undefined && filters.gender !== "" ? [String(filters.gender)] : [],
-        online_time: filters.online_time ? [String(filters.online_time)] : [],
-        creation_status: []
-      },
-      session_id: String(sessionId || ""),
-      req_type: off === 0 ? "default" : "only_content",
-      client_req_type: 3
-    };
-    const signed = signedLandpageRequest(body);
-    const res = await fetch(signed.url, { method: "POST", headers: signed.headers, body: signed.body, signal: AbortSignal.timeout(12000) });
-    if (!res.ok) throw new Error(`Hongguo filter HTTP ${res.status}`);
-    const rawText = await res.text();
-    const safeJson = rawText.replace(/("(?:series_id|vid)"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
-    const payload = JSON.parse(safeJson);
-    if (Number(payload?.code) !== 0) throw new Error("Bộ lọc Hongguo tạm không khả dụng");
-    const data = payload.data || {};
+    const data = await fetchLandpagePureJs({ filters: effectiveFilters, offset, sessionId, needPanel: false });
     const seen = new Set();
     const movies = [];
     for (const v of data.video_data || []) {
@@ -1166,15 +1157,107 @@ export async function discoverHongguoLibrary({
         })
       );
     }
-    return {
+    const result = {
       movies,
       hasMore: data.has_more === true,
-      nextOffset: Number(data.next_offset || off + movies.length),
-      sessionId: String(data.session_id || sessionId || "")
+      nextOffset: Number(data.next_offset || Number(offset || 0) + movies.length),
+      sessionId: String(data.session_id || sessionId || ""),
+      nextCursor: String(data.next_offset || "")
     };
+    writeCatalogCache(cacheKey, result);
+    return result;
   }
 
-  const res = feed === "new" ? await client.newReleases(cursor ? { cursor } : {}) : await client.discover(cursor ? { cursor } : {});
+  if (feed === "rank") {
+    const selContent = content || "all";
+    const selBoard = board || (selContent === "all" ? "ranklist_hot_play_sc" : "");
+    const off = Number(offset || cursor || 0) || 0;
+    const cacheKey = `rank:${selContent}:${selBoard}:${off}:${sessionId}`;
+    const cached = readCatalogCache(cacheKey);
+    if (cached) return cached;
+
+    const signed = signedMetadataRequest(
+      "/reading/bookapi/bookmall/cell/change/v",
+      {
+        tab_type: off === 0 ? "26" : "18",
+        client_req_type: "2",
+        client_template: "2",
+        background_selected_items: "",
+        category_id: "0",
+        limit: "20",
+        cell_sub_id: "0",
+        gender: "2",
+        cell_id: "7470092475068071998",
+        selected_items: selContent,
+        sub_selected_items: selBoard,
+        panel_selected_items: "",
+        offset: String(off),
+        session_id: String(sessionId || ""),
+        filter_ids: "",
+        unlimited_selector_change_type: "0"
+      },
+      null
+    );
+    const res = await fetch(signed.url, { method: "GET", headers: signed.headers, signal: AbortSignal.timeout(12000) });
+    if (!res.ok) throw new Error(`Hongguo rank HTTP ${res.status}`);
+    const rawText = await res.text();
+    const safeJson = rawText.replace(/("(?:series_id|vid)"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
+    const payload = JSON.parse(safeJson);
+    if (Number(payload?.code) !== 0) throw new Error("Bảng xếp hạng Hongguo tạm không khả dụng");
+    const cv = payload.data?.cell_view || {};
+    const outer = cv.cell_selector?.outer_row?.items || [];
+    const contents = outer.map(g => ({
+      id: String(g.selector_item_id || ""),
+      label: RANK_CONTENT_VI[g.selector_item_id] || g.show_name || g.selector_item_id,
+      selected: g.is_selected === true,
+      boards: (g.sub_cell_selector?.outer_row?.items || []).map(b => ({
+        id: String(b.selector_item_id || ""),
+        label: RANK_BOARD_VI[b.show_name] || b.show_name || b.selector_item_id,
+        selected: b.is_selected === true
+      }))
+    }));
+    const rows = (cv.cell_data || []).flatMap(c =>
+      Array.isArray(c?.video_data) ? c.video_data : c?.video_data ? [c.video_data] : []
+    );
+    const seen = new Set();
+    const movies = [];
+    for (let i = 0; i < rows.length; i++) {
+      const v = rows[i];
+      const id = String(v?.series_id || "");
+      if (!/^\d{6,30}$/.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      movies.push(
+        normalizeMovie(
+          {
+            ...v,
+            tags: Array.isArray(v.sub_title_list) ? v.sub_title_list.map(t => t?.content).filter(Boolean) : []
+          },
+          {
+            rankNumber: off + movies.length + 1,
+            scoreText: translateScore(v.score_text || v.hot_text || "")
+          }
+        )
+      );
+    }
+    const result = {
+      movies,
+      contents,
+      content: selContent,
+      board: selBoard || contents.find(c => c.id === selContent)?.boards?.[0]?.id || "",
+      hasMore: cv.has_more === true,
+      nextOffset: Number(cv.next_offset || off + movies.length),
+      sessionId: String(cv.session_id || sessionId || ""),
+      nextCursor: String(cv.next_offset || "")
+    };
+    writeCatalogCache(cacheKey, result);
+    return result;
+  }
+
+  // Search uses openhongguo WASM (lazy loaded only when user searches)
+  const client = await getOhgClient();
+  const q = String(query || "").trim();
+  if (!q) return { movies: [], hasMore: false, nextCursor: "" };
+  const res = await client.search(q, cursor ? { cursor } : {});
   return {
     movies: (res?.items || []).map(x => normalizeMovie(x)).filter(x => /^\d{6,30}$/.test(x.id)),
     hasMore: Boolean(res?.has_more),

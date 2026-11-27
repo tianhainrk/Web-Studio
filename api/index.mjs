@@ -392,7 +392,7 @@ export default async function handler(req,res){
     // ==================== HONGGUO SHORT DRAMA CATALOG, EPISODES & DRIVE UPLOAD ====================
     if(p==="/hongguo/filters"&&req.method==="GET"){
       const dimensions=await getHongguoFilters();
-      return send(res,200,{ok:true,dimensions});
+      return send(res,200,{ok:true,dimensions},{"Cache-Control":"private, max-age=300, stale-while-revalidate=600"});
     }
 
     if(p==="/hongguo/library"&&req.method==="GET"){
@@ -409,7 +409,7 @@ export default async function handler(req,res){
         try{filters=JSON.parse(u.searchParams.get("filters")||"{}");}catch{return send(res,400,{error:"Bộ lọc Hongguo không hợp lệ"});}
       }
       const result=await discoverHongguoLibrary({feed,cursor,content,board,filters,offset,sessionId,query});
-      return send(res,200,{ok:true,...result});
+      return send(res,200,{ok:true,...result},{"Cache-Control":"private, max-age=60, stale-while-revalidate=180"});
     }
 
     if(p==="/hongguo/resolve"&&req.method==="POST"){
