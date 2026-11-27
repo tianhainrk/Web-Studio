@@ -45,7 +45,7 @@ function loadRuntime() {
   runtime ??= (async () => {
     globalThis.crypto ??= webcrypto;
     const require = createRequire(import.meta.url);
-    require(join(here, 'dist', 'wasm_exec.js')); // 定义 globalThis.Go
+    require(join(here, 'dist', 'wasm_exec.cjs')); // 定义 globalThis.Go
     const go = new globalThis.Go();
     const bytes = await readFile(join(here, 'dist', 'openhongguo.wasm'));
     const { instance } = await WebAssembly.instantiate(bytes, go.importObject);
