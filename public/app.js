@@ -4,6 +4,8 @@ import { openMovieDetail } from "./detail.js";
 import {
   connectDrive,
   driveConnected,
+  restorePersistentDriveToken,
+  isPersistentDrive,
   setDriveToken,
   disconnectDrive,
   getRootFolderId,
@@ -24,7 +26,8 @@ let movies = [],
   managedItems = [],
   managerBusy = false,
   lastActiveTab = "catalog",
-  ddLoadedOnce = false;
+  ddLoadedOnce = false,
+  hgLoadedOnce = false;
 
 const api = async (p, options = {}) => {
   const r = await fetch("/api" + p, { credentials: "same-origin", ...options });
@@ -73,7 +76,7 @@ function updateDriveConnectionUI() {
 function switchTab(tabName) {
   lastActiveTab = tabName;
   document.querySelectorAll("[data-tab]").forEach(x => x.classList.toggle("active", x.dataset.tab === tabName));
-  ["catalog", "dramadownloader", "manager", "drive", "reels", "multiplatform"].forEach(x => {
+  ["catalog", "dramadownloader", "hongguo", "manager", "drive", "reels", "multiplatform"].forEach(x => {
     const node = $(x);
     if (node) node.classList.toggle("hidden", x !== tabName);
   });
@@ -86,6 +89,10 @@ function switchTab(tabName) {
   if (tabName === "dramadownloader" && !ddLoadedOnce) {
     ddLoadedOnce = true;
     loadDramaBoxCatalog(false);
+  }
+  if (tabName === "hongguo" && !hgLoadedOnce) {
+    hgLoadedOnce = true;
+    loadHongguoCatalog(false);
   }
 }
 
@@ -126,12 +133,13 @@ async function pollBackgroundTransfers() {
 
     const left = document.createElement("div");
     const epNum = String(job.currentEpisode || 1).padStart(3, "0");
+    const jobTitle = job.title || job.seriesTitle || `Phim #${job.seriesId}`;
+    const jobIdVal = job.jobId || job.id;
+    const pctVal = job.episodePercent ?? job.currentPercent ?? 0;
     left.innerHTML =
       `<strong style="color:#81e69b">⚡ Đang tải ngầm lên Google Drive (${active.length} tiến trình):</strong> ` +
-      `<span><b>${job.seriesTitle}</b> (ID: <code>${job.seriesId}</code>) · ` +
-      `Tập ${job.currentEpisode || 1} (EP${epNum}.mp4) [${(job.currentIndex || 0) + 1}/${job.totalSelected || 1}] · ${
-        job.currentPercent || 0
-      }%</span> ` +
+      `<span><b>${jobTitle}</b> (ID: <code>${job.seriesId}</code>) · ` +
+      `Tập ${job.currentEpisode || 1} (EP${epNum}.mp4) [${(job.currentIndex || 0) + 1}/${job.totalSelected || 1}] · ${pctVal}%</span> ` +
       `<small class="muted">(Tự động duy trì khi thoát trang web)</small>`;
 
     const right = document.createElement("div");
@@ -143,7 +151,7 @@ async function pollBackgroundTransfers() {
       openMovie({
         id: job.seriesId,
         source: job.source || inferSourceById(job.seriesId),
-        title: job.seriesTitle,
+        title: jobTitle,
         episodeCount: job.totalEpisodes || job.totalSelected
       });
 
@@ -152,7 +160,7 @@ async function pollBackgroundTransfers() {
     stopBtn.textContent = "Dừng tải";
     stopBtn.onclick = async () => {
       stopBtn.disabled = true;
-      await cancelServerTransferJob(job.id);
+      await cancelServerTransferJob(jobIdVal);
       await pollBackgroundTransfers();
     };
     right.append(openBtn, stopBtn);
@@ -182,6 +190,9 @@ async function auth() {
   $("headerActions").classList.toggle("hidden", !me.authenticated);
   updateDriveConnectionUI();
   if (me.authenticated) {
+    // Automatically restore permanent server-side Google Drive OAuth token so user never has to reconnect
+    await restorePersistentDriveToken().catch(() => false);
+    updateDriveConnectionUI();
     startBackgroundTransferPolling();
     if (location.hash === "#reels") {
       initReelsStudio();
@@ -190,6 +201,8 @@ async function auth() {
       switchTab("multiplatform");
     } else if (location.hash === "#dramadownloader") {
       switchTab("dramadownloader");
+    } else if (location.hash === "#hongguo") {
+      switchTab("hongguo");
     } else {
       await loadCatalog();
     }
@@ -990,9 +1003,313 @@ if ($("ddParseJsonBtn")) {
   };
 }
 
+// ==================== HONGGUO SHORT DRAMA TAB ====================
+const hgState = {
+  feed: "discover",
+  query: "",
+  cursor: "",
+  nextOffset: 0,
+  sessionId: "",
+  hasMore: false,
+  pending: false,
+  movies: [],
+  filterDimensions: null,
+  filters: {
+    genre: "",
+    category_dim_theme: "",
+    category_dim_role: "",
+    category_dim_epoch: "",
+    sort: "",
+    gender: "",
+    online_time: ""
+  },
+  rankContent: "all",
+  rankBoard: "",
+  rankContents: []
+};
+
+function hgPosterUrl(raw) {
+  if (!raw) return null;
+  return `/api/hongguo/img?url=${encodeURIComponent(raw)}`;
+}
+
+function renderHongguoMovies() {
+  const grid = $("hgMovies");
+  if (!grid) return;
+  grid.classList.toggle("ranked", hgState.feed === "rank");
+  grid.replaceChildren();
+  for (const movie of hgState.movies) {
+    const card = document.createElement("button");
+    card.className = "movie";
+    if (hgState.feed === "rank" && movie.rankNumber) {
+      const idx = document.createElement("div");
+      idx.className = "rank-index";
+      idx.textContent = String(movie.rankNumber);
+      card.append(idx);
+    }
+    const cover = document.createElement("div");
+    cover.className = "cover";
+    if (movie.poster) {
+      const img = document.createElement("img");
+      img.src = hgPosterUrl(movie.poster);
+      img.alt = movie.title;
+      img.loading = "lazy";
+      cover.append(img);
+    } else {
+      cover.textContent = "🎬";
+    }
+    const info = document.createElement("div");
+    info.className = "info";
+    const strong = document.createElement("strong");
+    strong.textContent = movie.title;
+    const meta = document.createElement("small");
+    const parts = [];
+    if (movie.episodeCount) parts.push(`${movie.episodeCount} tập`);
+    if (movie.scoreText) parts.push(`🔥 ${movie.scoreText}`);
+    parts.push(`ID: ${movie.id}`);
+    meta.textContent = parts.join(" · ");
+    info.append(strong, meta);
+    card.append(cover, info);
+    card.onclick = () =>
+      openMovie({
+        ...movie,
+        source: "hongguo",
+        platform: "hongguo",
+        poster: movie.poster
+      });
+    grid.append(card);
+  }
+}
+
+function renderHongguoFilterPanel() {
+  const wrap = $("hgFilterRows");
+  if (!wrap || !hgState.filterDimensions) return;
+  wrap.replaceChildren();
+  const active = [];
+  for (const dim of hgState.filterDimensions) {
+    const row = document.createElement("div");
+    row.className = "hg-filter-row";
+    const lbl = document.createElement("div");
+    lbl.className = "hg-filter-label";
+    lbl.textContent = dim.label;
+    const chips = document.createElement("div");
+    chips.className = "cat-chips";
+    if (dim.key === "category_dim_role") {
+      chips.id = "hgRoleChips";
+      chips.style.maxHeight = "78px";
+    }
+    const addChip = (val, text) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.classList.toggle("active", hgState.filters[dim.key] === val);
+      b.onclick = () => {
+        hgState.filters[dim.key] = val;
+        hgState.nextOffset = 0;
+        hgState.sessionId = "";
+        renderHongguoFilterPanel();
+        loadHongguoCatalog(false);
+      };
+      chips.append(b);
+    };
+    addChip("", dim.allLabel);
+    for (const opt of dim.options) {
+      if (hgState.filters[dim.key] === opt.value) active.push(`${dim.label}: ${opt.label}`);
+      addChip(opt.value, opt.label);
+    }
+    row.append(lbl, chips);
+    wrap.append(row);
+  }
+  if ($("hgFilterSummary")) {
+    $("hgFilterSummary").textContent = active.length
+      ? `Đang lọc: ${active.join(" · ")}`
+      : "Chưa chọn bộ lọc nào (hiển thị tất cả).";
+  }
+}
+
+function renderHongguoRankControls() {
+  const cWrap = $("hgRankContentChips");
+  const bWrap = $("hgRankBoardChips");
+  if (!cWrap || !bWrap) return;
+  cWrap.replaceChildren();
+  bWrap.replaceChildren();
+  const activeGroup = hgState.rankContents.find(c => c.id === hgState.rankContent) || hgState.rankContents[0];
+  for (const c of hgState.rankContents) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = c.label;
+    b.classList.toggle("active", c.id === (activeGroup?.id || ""));
+    b.onclick = () => {
+      hgState.rankContent = c.id;
+      hgState.rankBoard = c.boards?.[0]?.id || "";
+      hgState.cursor = "";
+      loadHongguoCatalog(false);
+    };
+    cWrap.append(b);
+  }
+  for (const brd of activeGroup?.boards || []) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = brd.label;
+    b.classList.toggle("active", brd.id === hgState.rankBoard);
+    b.onclick = () => {
+      hgState.rankBoard = brd.id;
+      hgState.cursor = "";
+      loadHongguoCatalog(false);
+    };
+    bWrap.append(b);
+  }
+}
+
+async function loadHongguoCatalog(append = false) {
+  if (hgState.pending) return;
+  hgState.pending = true;
+  if ($("hgLoadMore")) $("hgLoadMore").disabled = true;
+  if ($("hgRankPanel")) $("hgRankPanel").classList.toggle("hidden", hgState.feed !== "rank");
+  if ($("hgFilterPanel")) $("hgFilterPanel").classList.toggle("hidden", hgState.feed !== "filter");
+  if ($("hgStatus")) $("hgStatus").textContent = "Đang tải danh sách phim Hongguo...";
+  try {
+    if (hgState.feed === "filter" && !hgState.filterDimensions) {
+      const fRes = await api("/hongguo/filters");
+      hgState.filterDimensions = fRes.dimensions || [];
+      renderHongguoFilterPanel();
+    }
+    const params = new URLSearchParams({ feed: hgState.feed });
+    if (hgState.feed === "search") {
+      params.set("query", hgState.query);
+      if (append && hgState.cursor) params.set("cursor", hgState.cursor);
+    } else if (hgState.feed === "rank") {
+      if (hgState.rankContent) params.set("content", hgState.rankContent);
+      if (hgState.rankBoard) params.set("board", hgState.rankBoard);
+      if (append && hgState.cursor) params.set("cursor", hgState.cursor);
+    } else if (hgState.feed === "filter") {
+      params.set("filters", JSON.stringify(hgState.filters));
+      if (append) {
+        params.set("offset", String(hgState.nextOffset || 0));
+        if (hgState.sessionId) params.set("sessionId", hgState.sessionId);
+      }
+    } else if (append && hgState.cursor) {
+      params.set("cursor", hgState.cursor);
+    }
+
+    const data = await api("/hongguo/library?" + params.toString());
+    if (!append) hgState.movies = [];
+    const seen = new Set(hgState.movies.map(m => m.id));
+    for (const m of data.movies || []) {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        hgState.movies.push(m);
+      }
+    }
+    if (hgState.feed === "rank") {
+      if (Array.isArray(data.contents) && data.contents.length) hgState.rankContents = data.contents;
+      hgState.rankContent = data.content || hgState.rankContent;
+      hgState.rankBoard = data.board || hgState.rankBoard;
+      renderHongguoRankControls();
+    }
+    hgState.cursor = data.nextCursor || "";
+    hgState.nextOffset = data.nextOffset || hgState.movies.length;
+    hgState.sessionId = data.sessionId || hgState.sessionId;
+    hgState.hasMore = Boolean(data.hasMore);
+
+    renderHongguoMovies();
+    if ($("hgStatus")) {
+      $("hgStatus").textContent = `Hongguo · Đang hiển thị ${hgState.movies.length} phim${
+        hgState.hasMore ? " · có thể tải thêm" : ""
+      }`;
+    }
+    if ($("hgLoadMore")) {
+      $("hgLoadMore").classList.toggle("hidden", !hgState.hasMore);
+    }
+  } catch (e) {
+    if ($("hgStatus")) $("hgStatus").textContent = "Lỗi tải Hongguo: " + e.message;
+  } finally {
+    hgState.pending = false;
+    if ($("hgLoadMore")) $("hgLoadMore").disabled = false;
+  }
+}
+
+async function handleHongguoSearchOrOpen() {
+  const raw = ($("hgSearch")?.value || "").trim();
+  if (!raw) {
+    hgState.feed = $("hgFeed")?.value || "discover";
+    hgState.query = "";
+    hgState.cursor = "";
+    await loadHongguoCatalog(false);
+    return;
+  }
+  if (/^\d{6,30}$/.test(raw) || /hongguoduanju\.com|series_id=/i.test(raw)) {
+    try {
+      if ($("hgStatus")) $("hgStatus").textContent = "Đang mở phim Hongguo từ link/ID...";
+      const pl = await api("/hongguo/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: raw })
+      });
+      await openMovie({
+        ...pl.series,
+        id: pl.id,
+        source: "hongguo",
+        platform: "hongguo",
+        episodeCount: pl.episodes?.length || pl.series?.episodeCount
+      });
+    } catch (e) {
+      if ($("hgStatus")) $("hgStatus").textContent = "Lỗi mở Hongguo: " + e.message;
+    }
+    return;
+  }
+  hgState.feed = "search";
+  hgState.query = raw;
+  hgState.cursor = "";
+  await loadHongguoCatalog(false);
+}
+
+if ($("hgFeed")) {
+  $("hgFeed").onchange = () => {
+    hgState.feed = $("hgFeed").value;
+    hgState.query = "";
+    hgState.cursor = "";
+    hgState.nextOffset = 0;
+    hgState.sessionId = "";
+    loadHongguoCatalog(false);
+  };
+}
+if ($("hgRefresh")) $("hgRefresh").onclick = () => loadHongguoCatalog(false);
+if ($("hgLoadMore")) $("hgLoadMore").onclick = () => loadHongguoCatalog(true);
+if ($("hgSearchBtn")) $("hgSearchBtn").onclick = handleHongguoSearchOrOpen;
+if ($("hgSearch")) {
+  $("hgSearch").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleHongguoSearchOrOpen();
+    }
+  });
+}
+if ($("hgExpandRoleBtn")) {
+  $("hgExpandRoleBtn").onclick = e => {
+    const el = $("hgRoleChips");
+    if (!el) return;
+    const expanded = el.style.maxHeight === "none";
+    el.style.maxHeight = expanded ? "78px" : "none";
+    e.target.textContent = expanded ? "Mở rộng Thiết lập" : "Thu gọn Thiết lập";
+  };
+}
+if ($("hgResetFiltersBtn")) {
+  $("hgResetFiltersBtn").onclick = () => {
+    for (const k of Object.keys(hgState.filters)) hgState.filters[k] = "";
+    hgState.nextOffset = 0;
+    hgState.sessionId = "";
+    renderHongguoFilterPanel();
+    loadHongguoCatalog(false);
+  };
+}
+
 // ==================== DRIVE MANAGER TAB ====================
 async function fetchEpisodesForManagedItem(item, refresh = false) {
   const source = inferSourceById(item.id, item.source || item.platform);
+  if (source === "hongguo") {
+    return api(`/hongguo/series/${encodeURIComponent(item.id)}/episodes${refresh ? "?refresh=1" : ""}`);
+  }
   if (source === "dramabox") {
     return api(`/dramabox/series/${encodeURIComponent(item.id)}/episodes${refresh ? "?refresh=1" : ""}`);
   }
@@ -1050,6 +1367,7 @@ function renderDriveManager() {
     if (filter === "updating" && item.isComplete) return false;
     if (filter === "pinedrama" && src !== "pinedrama") return false;
     if (filter === "dramabox" && src !== "dramabox") return false;
+    if (filter === "hongguo" && src !== "hongguo") return false;
     return true;
   });
 
@@ -1058,7 +1376,7 @@ function renderDriveManager() {
     empty.className = "panel muted";
     empty.textContent = totalFolders
       ? "Không có bộ phim nào khớp bộ lọc tìm kiếm hiện tại."
-      : "Thư mục PineDrama-Library trên Google Drive chưa có bộ phim nào. Hãy chọn một phim từ Kho phim hoặc DramaDownloader → Drive để tải lên Drive.";
+      : "Thư mục PineDrama-Library trên Google Drive chưa có bộ phim nào. Hãy chọn một phim từ Kho phim, DramaDownloader hoặc Hongguo → Drive để tải lên Drive.";
     listEl.append(empty);
     return;
   }
@@ -1068,6 +1386,8 @@ function renderDriveManager() {
     item.source = src;
     item.platform = src;
     const isDramaBox = src === "dramabox";
+    const isHongguo = src === "hongguo";
+    const sourceLabel = isHongguo ? "Hongguo" : isDramaBox ? "DramaBox" : "PineDrama";
 
     const card = document.createElement("div");
     card.className = "manager-card";
@@ -1076,7 +1396,7 @@ function renderDriveManager() {
     posterBox.className = "manager-poster";
     if (item.poster) {
       const img = document.createElement("img");
-      img.src = item.poster;
+      img.src = isHongguo ? hgPosterUrl(item.poster) : item.poster;
       img.alt = item.title;
       img.loading = "lazy";
       img.referrerPolicy = "no-referrer";
@@ -1098,7 +1418,7 @@ function renderDriveManager() {
     const idLine = document.createElement("div");
     idLine.className = "manager-meta";
     idLine.innerHTML =
-      `<span class="source-tag ${isDramaBox ? "dramabox" : ""}">${isDramaBox ? "DramaBox" : "PineDrama"}</span> ` +
+      `<span class="source-tag ${isHongguo ? "hongguo" : isDramaBox ? "dramabox" : ""}">${sourceLabel}</span> ` +
       `<span>Thư mục ID: <code>${item.id}</code></span> · <a class="drive-link" href="${item.folderUrl}" target="_blank" rel="noopener">Mở thư mục Drive ↗</a>`;
     titleWrap.append(titleEl, idLine);
 
@@ -1194,7 +1514,7 @@ function renderDriveManager() {
       dlRangeBtn.disabled = true;
       checkUpdateBtn.disabled = true;
       try {
-        cardStatus.textContent = `Đang lấy danh sách tập mới nhất từ ${isDramaBox ? "DramaBox" : "PineDrama"}...`;
+        cardStatus.textContent = `Đang lấy danh sách tập mới nhất từ ${sourceLabel}...`;
         const pl = await fetchEpisodesForManagedItem(item, true);
         if (pl.series) {
           if (pl.series.title) item.title = pl.series.title;
@@ -1241,7 +1561,7 @@ function renderDriveManager() {
     checkUpdateBtn.onclick = async () => {
       checkUpdateBtn.disabled = true;
       try {
-        cardStatus.textContent = `Đang đồng bộ thông tin và kiểm tra tập mới trên ${isDramaBox ? "DramaBox" : "PineDrama"}...`;
+        cardStatus.textContent = `Đang đồng bộ thông tin và kiểm tra tập mới trên ${sourceLabel}...`;
         const pl = await fetchEpisodesForManagedItem(item, true);
         if (pl.series) {
           if (pl.series.title) {
@@ -1394,15 +1714,26 @@ $("managerOpenById").onclick = async () => {
         episodeCount: pl.episodes?.length || null
       });
     } else {
-      const pl = await api(`/series/${encodeURIComponent(rawId)}/episodes`);
-      await openMovie({
-        id: rawId,
-        source: "pinedrama",
-        platform: "pinedrama",
-        title: `Phim PineDrama #${rawId}`,
-        episodeCount: pl.episodes?.length || null,
-        description: "Mở trực tiếp theo Collection ID để xem và tải lên Google Drive."
-      });
+      try {
+        const pl = await api(`/series/${encodeURIComponent(rawId)}/episodes`);
+        await openMovie({
+          id: rawId,
+          source: "pinedrama",
+          platform: "pinedrama",
+          title: `Phim PineDrama #${rawId}`,
+          episodeCount: pl.episodes?.length || null,
+          description: "Mở trực tiếp theo Collection ID để xem và tải lên Google Drive."
+        });
+      } catch {
+        const hgPl = await api(`/hongguo/series/${encodeURIComponent(rawId)}/episodes`);
+        await openMovie({
+          ...hgPl.series,
+          id: rawId,
+          source: "hongguo",
+          platform: "hongguo",
+          episodeCount: hgPl.episodes?.length || hgPl.series?.episodeCount || null
+        });
+      }
     }
   } catch (e) {
     status("Không tìm thấy hoặc không tải được phim ID " + rawId + ": " + e.message, true);
@@ -1410,6 +1741,12 @@ $("managerOpenById").onclick = async () => {
 };
 
 // ==================== GOOGLE DRIVE CONFIG TAB ====================
+if ($("googleConnectPermanent")) {
+  $("googleConnectPermanent").onclick = () => {
+    status("Đang chuyển sang trang cấp quyền Google Drive vĩnh viễn (tự động gia hạn)...");
+    window.location.href = "/api/reels/oauth/google/start";
+  };
+}
 $("googleConnect").onclick = handleConnectDrive;
 $("googleDisconnect").onclick = () => {
   disconnectDrive();

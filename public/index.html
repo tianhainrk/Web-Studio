@@ -77,6 +77,10 @@
 .bg-transfer-banner{border:1px solid #483b6a;background:linear-gradient(90deg,#1d1930,#182628);border-radius:12px;padding:11px 14px;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .source-tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700;background:#2b2244;color:#d2b8ff;border:1px solid #523d82}
 .source-tag.dramabox{background:#3a1d36;color:#ffadd8;border-color:#7d396f}
+.source-tag.hongguo{background:#3e1b22;color:#ff9aa8;border-color:#8a2f3d}
+.hg-filter-row{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid #262a40}
+.hg-filter-row:last-child{border-bottom:none}
+.hg-filter-label{width:88px;flex-shrink:0;font-size:12px;font-weight:700;color:#c7b9e6;padding-top:5px}
 
 @media(max-width:600px){
   main{padding:12px}header{padding:12px}h1{font-size:17px}
@@ -180,6 +184,7 @@
     <nav class="tabs">
       <button class="active" data-tab="catalog">Kho phim</button>
       <button data-tab="dramadownloader">DramaDownloader → Drive</button>
+      <button data-tab="hongguo">Hongguo → Drive</button>
       <button data-tab="manager">Manager (Drive)</button>
       <button data-tab="drive">Google Drive</button>
        <button data-tab="reels">Facebook Reels / Muse</button>
@@ -280,6 +285,53 @@
       </details>
     </section>
 
+    <section id="hongguo" class="hidden">
+      <div class="toolbar">
+        <select id="hgFeed">
+          <option value="discover">🔥 Khám phá (Đề xuất)</option>
+          <option value="rank">🏆 Xếp hạng (BXH Hongguo)</option>
+          <option value="filter">🎛️ Lọc phim (7 nhóm Tiếng Việt)</option>
+          <option value="new">🆕 Phim mới ra mắt</option>
+        </select>
+        <input id="hgSearch" type="search" placeholder="Tìm tên phim Hongguo hoặc dán Series ID / link hongguoduanju...">
+        <button class="primary" id="hgSearchBtn">Tìm / Mở</button>
+        <button id="hgRefresh" class="detail-secondary">Làm mới</button>
+      </div>
+
+      <div id="hgRankPanel" class="panel hidden" style="padding:14px 16px;margin:12px 0">
+        <div class="hg-filter-row">
+          <div class="hg-filter-label">Nhóm phim</div>
+          <div id="hgRankContentChips" class="cat-chips"></div>
+        </div>
+        <div class="hg-filter-row">
+          <div class="hg-filter-label">Bảng XH</div>
+          <div id="hgRankBoardChips" class="cat-chips"></div>
+        </div>
+      </div>
+
+      <div id="hgFilterPanel" class="panel hidden" style="padding:14px 16px;margin:12px 0">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <strong style="font-size:13px;color:#d6c4ff">Bộ lọc phim Hongguo (Tiếng Việt)</strong>
+          <div class="row">
+            <button id="hgExpandRoleBtn" class="btn-sm detail-secondary">Mở rộng Thiết lập</button>
+            <button id="hgResetFiltersBtn" class="btn-sm detail-secondary">Xóa bộ lọc</button>
+          </div>
+        </div>
+        <div id="hgFilterRows"></div>
+        <small id="hgFilterSummary" class="muted" style="display:block;margin-top:8px">Chưa chọn bộ lọc nào.</small>
+      </div>
+
+      <p class="notice" style="margin:8px 0 0">
+        <small>Chọn phim Hongguo bên dưới để xem danh sách tập và tải trực tiếp (hoặc tải ngầm 1080p HD khi tắt tab) vào <code>PineDrama-Library/&lt;Series_ID&gt;</code> trên Google Drive.</small>
+      </p>
+
+      <div class="statline" id="hgStatus">Đang chuẩn bị kho phim Hongguo...</div>
+      <div class="grid" id="hgMovies"></div>
+      <div class="row" style="justify-content:center;margin:24px 0">
+        <button id="hgLoadMore" class="primary hidden">Tải thêm phim Hongguo</button>
+      </div>
+    </section>
+
     <section id="detail" class="panel hidden"></section>
 
     <section id="manager" class="hidden">
@@ -304,6 +356,7 @@
             <option value="complete">Đã tải đủ bộ</option>
             <option value="pinedrama">Nguồn: PineDrama</option>
             <option value="dramabox">Nguồn: DramaBox</option>
+            <option value="hongguo">Nguồn: Hongguo</option>
           </select>
         </div>
 
@@ -325,7 +378,8 @@
         </p>
 
         <div class="row" style="margin:14px 0">
-          <button class="primary" id="googleConnect">Kết nối Google Drive (OAuth)</button>
+          <button class="primary" id="googleConnectPermanent">⭐ Liên kết Google Drive vĩnh viễn (Tự động gia hạn)</button>
+          <button class="detail-secondary" id="googleConnect">Kết nối nhanh (Popup 1 giờ)</button>
           <button id="googleDisconnect" class="detail-secondary hidden">Ngắt kết nối</button>
           <span id="driveState" class="muted">Chưa kết nối</span>
         </div>

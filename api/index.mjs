@@ -1,4 +1,4 @@
-import {isOAuthCallbackRequest} from "../src/reels-core.mjs";
+import {isOAuthCallbackRequest, getGoogleAccessToken} from "../src/reels-core.mjs";
 import {reelsRoute} from "../src/reels-api.mjs";
 import {dispatchReelsWorker} from "../src/reels-dispatch.mjs";
 import {db} from "../src/reels-core.mjs";
@@ -14,17 +14,41 @@ import {
   resolveDramaBoxTarget
 } from "../src/dramabox-provider.mjs";
 import {
+  HONGGUO_FEEDS,
+  validHongguoId,
+  getHongguoFilters,
+  discoverHongguoLibrary,
+  getHongguoSeriesPlaylist,
+  resolveHongguoEpisodeStream,
+  downloadAndDecryptHongguoMp4
+} from "../src/hongguo-provider.mjs";
+import {
   startBackgroundTransfer,
   getTransferJob,
   listTransferJobs,
   cancelTransferJob,
-  streamRemoteMP4ToDrive
+  streamRemoteMP4ToDrive,
+  uploadBufferToDrive,
+  readPersistentTransferQueue,
+  writePersistentTransferQueue
 } from "../src/transfer-queue.mjs";
 const PASS=process.env.STUDIO_PASSWORD||"", SECRET=process.env.SESSION_SECRET||"";
+const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const SESSION_MAX_AGE = 365 * 24 * 60 * 60;
 function send(res,code,body,headers={}){res.writeHead(code,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff",...headers});res.end(JSON.stringify(body));}
 function equal(a,b){let x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&timingSafeEqual(x,y)}
 function sig(s){return createHmac("sha256",SECRET).update(s).digest("hex")}
-function authed(req){let raw=(req.headers.cookie||"").split(";").map(s=>s.trim()).find(s=>s.startsWith("pws="));if(!raw)return false;let m=/^(\d{13})\.([a-f0-9]{64})$/.exec(raw.slice(4));return !!m&&Number(m[1])>Date.now()&&Number(m[1])<=Date.now()+86400000&&equal(m[2],sig(m[1]))}
+function makeSessionCookie(){const exp=String(Date.now()+SESSION_TTL_MS);return "pws="+exp+"."+sig(exp)+"; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age="+SESSION_MAX_AGE;}
+function authed(req){let raw=(req.headers.cookie||"").split(";").map(s=>s.trim()).find(s=>s.startsWith("pws="));if(!raw)return false;let m=/^(\d{13})\.([a-f0-9]{64})$/.exec(raw.slice(4));return !!m&&Number(m[1])>Date.now()&&Number(m[1])<=Date.now()+SESSION_TTL_MS+86400000&&equal(m[2],sig(m[1]))}
+async function dispatchDriveTransferWorker(){
+  const token=process.env.GITHUB_REELS_WORKFLOW_TOKEN||"";
+  if(!token)return {dispatched:false,reason:"missing_token"};
+  const repo=process.env.GITHUB_REELS_REPOSITORY||"tianhainrk/Web-Studio";
+  if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo))return {dispatched:false,reason:"bad_repo"};
+  const url="https://api.github.com/repos/"+repo+"/actions/workflows/drive-transfer-worker.yml/dispatches";
+  const resp=await fetch(url,{method:"POST",headers:{Authorization:"Bearer "+token,Accept:"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","Content-Type":"application/json","User-Agent":"AnpiDrama-Transfer-Worker"},body:JSON.stringify({ref:"main"}),redirect:"error",signal:AbortSignal.timeout(12000)});
+  return {dispatched:resp.status===204,status:resp.status};
+}
 async function input(req){let chunks=[],total=0;for await(const c of req){total+=c.length;if(total>524288)throw Error("Body too large");chunks.push(c)}return JSON.parse(Buffer.concat(chunks).toString("utf8")||"{}")}
 function id(s){return /^[1-9]\d{0,18}$/.test(s||"")&&BigInt(s)<=9223372036854775807n}
 const playlistCache=new Map(), streamCache=new Map();
@@ -76,12 +100,22 @@ export default async function handler(req,res){
       const data=await input(req);
       const hashed=s=>createHmac("sha256",SECRET).update(String(s)).digest("hex");
       if(!equal(hashed(data.password||""),hashed(PASS)))return send(res,401,{error:"Sai mật khẩu"});
-      let exp=String(Date.now()+86400000),v=exp+"."+sig(exp);
-      return send(res,200,{ok:true},{"Set-Cookie":"pws="+v+"; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400"});
+      return send(res,200,{ok:true},{"Set-Cookie":makeSessionCookie()});
     }
-    if(p==="/me")return send(res,200,{authenticated:authed(req),googleClientId:authed(req)?process.env.GOOGLE_CLIENT_ID||"":""});
+    if(p==="/me"){
+      const ok=authed(req);
+      return send(res,200,{authenticated:ok,googleClientId:ok?process.env.GOOGLE_CLIENT_ID||"":""},ok?{"Set-Cookie":makeSessionCookie()}:{});
+    }
     if(p==="/logout"&&req.method==="POST")return send(res,200,{ok:true},{"Set-Cookie":"pws=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"});
     if(!authed(req))return send(res,401,{error:"Cần đăng nhập"});
+    if(p==="/drive/token"&&req.method==="GET"){
+      try{
+        const accessToken=await getGoogleAccessToken();
+        return send(res,200,{ok:true,accessToken,persistent:true});
+      }catch(e){
+        return send(res,200,{ok:false,persistent:false,reason:e.message});
+      }
+    }
     if(p.startsWith("/reels/"))return reelsRoute(req,res,p.slice(6));
 
 
@@ -355,21 +389,147 @@ export default async function handler(req,res){
       return send(res,200,{ok:true,episode:ep.number,size:uploaded.size,file:uploaded.file});
     }
 
+    // ==================== HONGGUO SHORT DRAMA CATALOG, EPISODES & DRIVE UPLOAD ====================
+    if(p==="/hongguo/filters"&&req.method==="GET"){
+      const dimensions=await getHongguoFilters();
+      return send(res,200,{ok:true,dimensions});
+    }
+
+    if(p==="/hongguo/library"&&req.method==="GET"){
+      const feed=u.searchParams.get("feed")||"discover";
+      if(!HONGGUO_FEEDS.includes(feed))return send(res,400,{error:"Danh mục Hongguo không hợp lệ"});
+      const cursor=u.searchParams.get("cursor")||"";
+      const content=u.searchParams.get("content")||"";
+      const board=u.searchParams.get("board")||"";
+      const query=String(u.searchParams.get("query")||u.searchParams.get("q")||"").trim().slice(0,120);
+      const offset=Number(u.searchParams.get("offset")||0);
+      const sessionId=u.searchParams.get("sessionId")||"";
+      let filters={};
+      if(feed==="filter"){
+        try{filters=JSON.parse(u.searchParams.get("filters")||"{}");}catch{return send(res,400,{error:"Bộ lọc Hongguo không hợp lệ"});}
+      }
+      const result=await discoverHongguoLibrary({feed,cursor,content,board,filters,offset,sessionId,query});
+      return send(res,200,{ok:true,...result});
+    }
+
+    if(p==="/hongguo/resolve"&&req.method==="POST"){
+      const body=await input(req);
+      const sid=validHongguoId(body.target||body.url||body.id||"");
+      if(!sid)return send(res,400,{error:"Vui lòng nhập Series ID hoặc link hongguoduanju.com hợp lệ"});
+      const pl=await getHongguoSeriesPlaylist(sid,{refresh:true});
+      return send(res,200,{ok:true,...pl});
+    }
+
+    if(p==="/hongguo/img"&&req.method==="GET"){
+      const target=u.searchParams.get("url")||"";
+      let parsed;
+      try{parsed=new URL(target);}catch{return send(res,400,{error:"URL ảnh không hợp lệ"});}
+      if(!["http:","https:"].includes(parsed.protocol))return send(res,400,{error:"URL ảnh không hợp lệ"});
+      const r=await fetch(parsed.href,{headers:{"User-Agent":"Mozilla/5.0",Referer:"https://hongguoduanju.com/"},signal:AbortSignal.timeout(10000)});
+      if(!r.ok)return send(res,r.status,{error:"Không tải được ảnh"});
+      const buf=Buffer.from(await r.arrayBuffer());
+      res.writeHead(200,{"Content-Type":r.headers.get("content-type")||"image/jpeg","Content-Length":String(buf.length),"Cache-Control":"public, max-age=86400"});
+      return res.end(buf);
+    }
+
+    let hgMatch=p.match(/^\/hongguo\/series\/(\d+)\/episodes$/);
+    if(hgMatch&&req.method==="GET"){
+      const sid=validHongguoId(hgMatch[1]);
+      if(!sid)return send(res,400,{error:"Series ID Hongguo không hợp lệ"});
+      const refresh=u.searchParams.get("refresh")==="1";
+      const result=await getHongguoSeriesPlaylist(sid,{refresh});
+      return send(res,200,result);
+    }
+
+    hgMatch=p.match(/^\/hongguo\/series\/(\d+)\/episodes\/([^/]+)\/play$/);
+    if(hgMatch&&req.method==="GET"){
+      const sid=validHongguoId(hgMatch[1]);
+      const epIdOrNum=decodeURIComponent(hgMatch[2]);
+      if(!sid)return send(res,400,{error:"Series ID Hongguo không hợp lệ"});
+      const pl=await getHongguoSeriesPlaylist(sid);
+      const ep=pl.episodes.find(x=>String(x.id)===epIdOrNum||String(x.number)===epIdOrNum);
+      if(!ep)return send(res,404,{error:"Không tìm thấy tập phim Hongguo"});
+      const streamInfo=await resolveHongguoEpisodeStream(sid,ep.id,{epIndex:ep.number,contentType:ep.contentType||"1004"});
+      const mp4=await downloadAndDecryptHongguoMp4(streamInfo);
+      res.writeHead(200,{"Content-Type":"video/mp4","Content-Length":String(mp4.length),"Accept-Ranges":"bytes","Cache-Control":"no-store","X-Video-Quality":streamInfo.quality||""});
+      return res.end(mp4);
+    }
+
+    hgMatch=p.match(/^\/hongguo\/series\/(\d+)\/episodes\/([^/]+)\/drive-upload$/);
+    if(hgMatch&&req.method==="POST"){
+      const body=await input(req);
+      const sid=validHongguoId(hgMatch[1]);
+      const epIdOrNum=decodeURIComponent(hgMatch[2]);
+      const folderId=String(body.folderId||"").trim();
+      const fileName=String(body.fileName||"").replace(/[\/\\\r\n\0]/g,"_").trim().slice(0,140);
+      let accessToken=String(body.accessToken||"").trim();
+      if(accessToken.length<16){try{accessToken=await getGoogleAccessToken();}catch{}}
+      if(!sid||!/^[a-zA-Z0-9_-]{10,128}$/.test(folderId)||!fileName||accessToken.length<16)
+        return send(res,400,{error:"Thiếu thông tin thư mục Google Drive hoặc token OAuth"});
+      const pl=await getHongguoSeriesPlaylist(sid);
+      const ep=pl.episodes.find(x=>String(x.id)===epIdOrNum||String(x.number)===epIdOrNum);
+      if(!ep)return send(res,404,{error:"Không tìm thấy tập phim Hongguo"});
+      const streamInfo=await resolveHongguoEpisodeStream(sid,ep.id,{epIndex:ep.number,contentType:ep.contentType||"1004"});
+      const mp4=await downloadAndDecryptHongguoMp4(streamInfo);
+      const uploaded=await uploadBufferToDrive({buffer:mp4,folderId,fileName,accessToken});
+      return send(res,200,{ok:true,episode:ep.number,quality:streamInfo.quality||"HD",codec:streamInfo.codec||"",size:uploaded.size,file:uploaded.file});
+    }
+
     // ==================== BACKGROUND TRANSFER QUEUE (SURVIVES PAGE EXIT) ====================
     if(p==="/transfer/jobs"&&req.method==="GET"){
-      return send(res,200,{ok:true,jobs:listTransferJobs()});
+      const seriesIdFilter=u.searchParams.get("seriesId")||"";
+      const memJobs=listTransferJobs();
+      let driveJobs=[];
+      try{
+        const tok=String(req.headers["x-drive-token"]||"").trim()||(await getGoogleAccessToken().catch(()=>""));
+        if(tok.length>=16){
+          const q=await readPersistentTransferQueue(tok);
+          driveJobs=q.jobs||[];
+        }
+      }catch{}
+      const merged=new Map();
+      for(const j of driveJobs)if(j?.jobId)merged.set(j.jobId,j);
+      for(const j of memJobs)if(j?.jobId)merged.set(j.jobId,j);
+      let list=[...merged.values()].sort((a,b)=>String(b.updatedAt||"").localeCompare(String(a.updatedAt||"")));
+      if(seriesIdFilter)list=list.filter(j=>String(j.seriesId)===String(seriesIdFilter));
+      return send(res,200,{ok:true,jobs:list});
     }
 
     if(p==="/transfer/status"&&req.method==="GET"){
       const jobId=u.searchParams.get("jobId")||"";
-      const job=getTransferJob(jobId);
+      let job=getTransferJob(jobId);
+      if(!job){
+        try{
+          const tok=String(req.headers["x-drive-token"]||"").trim()||(await getGoogleAccessToken().catch(()=>""));
+          if(tok.length>=16){
+            const q=await readPersistentTransferQueue(tok);
+            job=(q.jobs||[]).find(x=>x.jobId===jobId)||null;
+          }
+        }catch{}
+      }
       if(!job)return send(res,404,{error:"Không tìm thấy tiến trình tải"});
       return send(res,200,{ok:true,job});
     }
 
     if(p==="/transfer/cancel"&&req.method==="POST"){
       const body=await input(req);
-      const job=cancelTransferJob(body.jobId);
+      let job=cancelTransferJob(body.jobId);
+      if(!job){
+        try{
+          const tok=String(body.accessToken||req.headers["x-drive-token"]||"").trim()||(await getGoogleAccessToken().catch(()=>""));
+          if(tok.length>=16){
+            const q=await readPersistentTransferQueue(tok);
+            const found=(q.jobs||[]).find(x=>x.jobId===body.jobId);
+            if(found){
+              found.status="cancelled";
+              found.message="Đã dừng tải theo yêu cầu.";
+              found.updatedAt=new Date().toISOString();
+              await writePersistentTransferQueue(tok,q.jobs,q.fileId,q.rootId);
+              job=found;
+            }
+          }
+        }catch{}
+      }
       if(!job)return send(res,404,{error:"Không tìm thấy tiến trình tải để dừng"});
       return send(res,200,{ok:true,job});
     }
@@ -377,16 +537,68 @@ export default async function handler(req,res){
     if(p==="/transfer/start"&&req.method==="POST"){
       const body=await input(req);
       const series=body.series||{};
-      const source=String(series.source||series.platform||"pinedrama").toLowerCase();
+      const source=String(body.source||series.source||series.platform||"pinedrama").toLowerCase();
       const seriesId=String(series.id||"").trim();
-      const accessToken=String(body.accessToken||"").trim();
+      let accessToken=String(body.accessToken||"").trim();
+      if(accessToken.length<16){try{accessToken=await getGoogleAccessToken();}catch{}}
       const options=body.options||{};
       if(!seriesId||accessToken.length<16){
         return send(res,400,{error:"Thiếu ID phim hoặc Google Drive Access Token"});
       }
 
+      // On Vercel (or when persistent GitHub Actions worker is configured), persist job to Drive queue and dispatch worker!
+      if(process.env.GITHUB_REELS_WORKFLOW_TOKEN){
+        const q=await readPersistentTransferQueue(accessToken);
+        const existing=(q.jobs||[]).find(j=>String(j.seriesId)===seriesId&&(j.status==="queued"||j.status==="running"));
+        if(existing){
+          await dispatchDriveTransferWorker().catch(()=>{});
+          return send(res,200,{ok:true,job:existing,mode:"worker"});
+        }
+        const mode=options.mode==="range"?"range":"all";
+        const fromEp=mode==="range"?Number(options.fromEpisode||1):1;
+        const toEp=mode==="range"?Number(options.toEpisode||series.episodeCount||5000):Number(series.episodeCount||5000);
+        const jobId=`job_${source}_${seriesId}_${Date.now()}`;
+        const job={
+          jobId,
+          seriesId,
+          source,
+          series:{...series,id:seriesId,source,platform:source},
+          title:series.title||`Phim #${seriesId}`,
+          poster:series.poster||null,
+          mode,
+          fromEpisode:fromEp,
+          toEpisode:toEp,
+          skipExisting:options.skipExisting!==false,
+          status:"queued",
+          phase:"queued",
+          currentEpisode:fromEp,
+          currentIndex:0,
+          totalSelected:mode==="range"?Math.max(1,toEp-fromEp+1):Number(series.episodeCount||1),
+          episodePercent:0,
+          overallPercent:0,
+          uploadedEpisodes:[],
+          newlyUploadedCount:0,
+          skippedCount:0,
+          message:"Đã đưa vào hàng đợi Worker chạy ngầm (bạn có thể tắt tab, phim vẫn tiếp tục tải lên Google Drive)...",
+          error:null,
+          startedAt:new Date().toISOString(),
+          updatedAt:new Date().toISOString()
+        };
+        q.jobs.unshift(job);
+        await writePersistentTransferQueue(accessToken,q.jobs,q.fileId,q.rootId);
+        const disp=await dispatchDriveTransferWorker().catch(()=>({dispatched:false}));
+        return send(res,200,{ok:true,job,mode:"worker",dispatched:disp.dispatched});
+      }
+
       let allEpisodes=[];
-      if(source==="dramabox"){
+      if(source==="hongguo"){
+        const pl=await getHongguoSeriesPlaylist(seriesId);
+        allEpisodes=pl.episodes;
+        if(!series.title)series.title=pl.series.title;
+        if(!series.poster)series.poster=pl.series.poster;
+        if(!series.description)series.description=pl.series.description;
+        series.episodeCount=allEpisodes.length;
+      }else if(source==="dramabox"){
         const pl=await getDramaBoxSeriesPlaylist(seriesId);
         allEpisodes=pl.episodes;
         if(!series.title)series.title=pl.movie.title;
@@ -413,6 +625,16 @@ export default async function handler(req,res){
         return send(res,400,{error:`Không có tập nào trong khoảng ${fromEp} - ${toEp}`});
       }
 
+      const uploadEpisode = source==="hongguo"
+        ? async (ep,{folderId,fileName,accessToken:tok,signal,onProgress})=>{
+            onProgress(10);
+            const streamInfo=await resolveHongguoEpisodeStream(seriesId,ep.id,{epIndex:ep.number,contentType:ep.contentType||"1004"});
+            onProgress(35);
+            const mp4=await downloadAndDecryptHongguoMp4(streamInfo,signal);
+            return uploadBufferToDrive({buffer:mp4,folderId,fileName,accessToken:tok,onProgress,signal});
+          }
+        : null;
+
       const resolveStreamUrl=async ep=>{
         if(source==="dramabox"){
           if(ep.url)return {url:ep.url,userAgent:"okhttp/4.10.0"};
@@ -433,7 +655,8 @@ export default async function handler(req,res){
         selectedEpisodes,
         skipExisting:options.skipExisting!==false,
         accessToken,
-        resolveStreamUrl
+        resolveStreamUrl,
+        uploadEpisode
       });
 
       return send(res,200,{ok:true,job});

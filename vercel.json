@@ -13,6 +13,10 @@
     }
   ],
   "functions": {
+    "api/index.mjs": {
+      "maxDuration": 60,
+      "includeFiles": "vendor/openhongguo/**"
+    },
     "api/dramadownloader.py": {
       "maxDuration": 60
     }

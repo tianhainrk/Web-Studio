@@ -76,7 +76,7 @@ export async function ensureDriveSeriesFolder(accessToken, series) {
   const rootId =
     (await findDriveFolder(accessToken, "PineDrama-Library")) ||
     (await createDriveFolder(accessToken, "PineDrama-Library", null, {
-      description: "Thư mục gốc lưu trữ phim PineDrama & DramaBox (Phân chia theo ID phim)"
+      description: "Thư mục gốc lưu trữ phim PineDrama, DramaBox & Hongguo (Phân chia theo ID phim)"
     }));
 
   const source = String(series?.source || series?.platform || "pinedrama").toLowerCase();
@@ -346,6 +346,111 @@ export async function streamRemoteMP4ToDrive({
   return { size: bytes.byteLength, file: meta };
 }
 
+export async function uploadBufferToDrive({
+  buffer,
+  folderId,
+  fileName,
+  accessToken,
+  onProgress = () => {},
+  signal = null
+}) {
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (!bytes.byteLength || bytes.byteLength > 250 * 1024 * 1024) {
+    throw Error(`Kích thước video không hợp lệ (${bytes.byteLength} bytes)`);
+  }
+  onProgress(20);
+  const initRes = await fetch(DRIVE_UPLOAD, {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + accessToken,
+      "Content-Type": "application/json; charset=UTF-8",
+      "X-Upload-Content-Type": "video/mp4",
+      "X-Upload-Content-Length": String(bytes.byteLength)
+    },
+    body: JSON.stringify({ name: fileName, parents: [folderId] }),
+    signal: signal || AbortSignal.timeout(30000)
+  });
+  if (!initRes.ok) {
+    const errBody = await initRes.json().catch(() => ({}));
+    throw Error(errBody?.error?.message || `Google Drive từ chối mở phiên tải lên (HTTP ${initRes.status})`);
+  }
+  const location = initRes.headers.get("Location");
+  if (!location) throw Error("Google Drive không trả về URL phiên resumable");
+
+  const putRes = await fetch(location, {
+    method: "PUT",
+    headers: { "Content-Type": "video/mp4", "Content-Length": String(bytes.byteLength) },
+    body: bytes,
+    signal: signal || AbortSignal.timeout(150000)
+  });
+  if (putRes.status !== 200 && putRes.status !== 201) {
+    const errText = await putRes.text().catch(() => "");
+    throw Error(`Google Drive lỗi khi ghi video (HTTP ${putRes.status}): ${errText.slice(0, 120)}`);
+  }
+  const meta = await putRes.json().catch(() => ({}));
+  onProgress(100);
+  return { size: bytes.byteLength, file: meta };
+}
+
+const QUEUE_FILE_NAME = "_transfer_queue.json";
+
+export async function readPersistentTransferQueue(accessToken) {
+  const rootId =
+    (await findDriveFolder(accessToken, "PineDrama-Library")) ||
+    (await createDriveFolder(accessToken, "PineDrama-Library", null, {
+      description: "Thư mục gốc lưu trữ phim PineDrama, DramaBox & Hongguo (Phân chia theo ID phim)"
+    }));
+  const q = `name = '${QUEUE_FILE_NAME}' and '${quoteDrive(rootId)}' in parents and trashed = false`;
+  const res = await driveRequest(accessToken, `files?fields=files(id,name)&pageSize=5&q=${encodeURIComponent(q)}`);
+  const file = res.files?.[0] || null;
+  if (!file) return { rootId, fileId: null, jobs: [] };
+  const data = await readDriveJson(accessToken, file.id);
+  return { rootId, fileId: file.id, jobs: Array.isArray(data?.jobs) ? data.jobs : [] };
+}
+
+export async function writePersistentTransferQueue(accessToken, queueJobs, existingFileId = null, rootId = null) {
+  const trimmed = (queueJobs || []).slice(0, 30);
+  const jsonBytes = Buffer.from(JSON.stringify({ updatedAt: new Date().toISOString(), jobs: trimmed }, null, 2), "utf8");
+  if (existingFileId) {
+    const patchRes = await fetch(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFileId)}?uploadType=media&fields=id`,
+      {
+        method: "PATCH",
+        headers: { Authorization: "Bearer " + accessToken, "Content-Type": "application/json; charset=UTF-8" },
+        body: jsonBytes,
+        signal: AbortSignal.timeout(25000)
+      }
+    );
+    if (patchRes.ok) return existingFileId;
+  }
+  const parentId =
+    rootId ||
+    (await findDriveFolder(accessToken, "PineDrama-Library")) ||
+    (await createDriveFolder(accessToken, "PineDrama-Library"));
+  const initRes = await fetch(DRIVE_UPLOAD, {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + accessToken,
+      "Content-Type": "application/json; charset=UTF-8",
+      "X-Upload-Content-Type": "application/json",
+      "X-Upload-Content-Length": String(jsonBytes.byteLength)
+    },
+    body: JSON.stringify({ name: QUEUE_FILE_NAME, parents: [parentId] }),
+    signal: AbortSignal.timeout(25000)
+  });
+  if (!initRes.ok) throw Error(`Không tạo được ${QUEUE_FILE_NAME} (HTTP ${initRes.status})`);
+  const location = initRes.headers.get("Location");
+  const putRes = await fetch(location, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "Content-Length": String(jsonBytes.byteLength) },
+    body: jsonBytes,
+    signal: AbortSignal.timeout(25000)
+  });
+  if (!putRes.ok) throw Error(`Không ghi được ${QUEUE_FILE_NAME} (HTTP ${putRes.status})`);
+  const meta = await putRes.json().catch(() => ({}));
+  return meta.id || null;
+}
+
 function sanitizeJobView(job) {
   return {
     jobId: job.jobId,
@@ -410,7 +515,8 @@ export function startBackgroundTransfer({
   selectedEpisodes,
   skipExisting = true,
   accessToken,
-  resolveStreamUrl
+  resolveStreamUrl,
+  uploadEpisode = null
 }) {
   const seriesId = String(series?.id || "").trim();
   const source = String(series?.source || series?.platform || "pinedrama").toLowerCase();
@@ -432,6 +538,7 @@ export function startBackgroundTransfer({
     skipExisting: skipExisting !== false,
     accessToken,
     resolveStreamUrl,
+    uploadEpisode,
     abortController,
     aborted: false,
     folderId: null,
@@ -524,24 +631,39 @@ async function runTransferJobLoop(job) {
       job.phase = "uploading";
       touch(`[${i + 1}/${total}] Tập ${epNum} (${fileName}): đang lấy luồng video...`);
 
-      const streamInfo = await job.resolveStreamUrl(ep);
-      if (!streamInfo?.url) {
-        throw Error(`Tập ${epNum} không có URL MP4 khả dụng để tải lên Drive`);
-      }
-
-      const uploaded = await streamRemoteMP4ToDrive({
-        videoUrl: streamInfo.url,
-        userAgent: streamInfo.userAgent || "okhttp/4.10.0",
-        folderId,
-        fileName,
-        accessToken: job.accessToken,
-        signal: job.abortController.signal,
-        onProgress: pct => {
-          job.episodePercent = pct;
-          job.overallPercent = Math.min(99, Math.round(((i + pct / 100) / total) * 100));
-          touch(`[${i + 1}/${total}] Tập ${epNum} (${fileName}): đang tải ngầm lên Drive (${pct}%)`);
+      let uploaded;
+      if (typeof job.uploadEpisode === "function") {
+        uploaded = await job.uploadEpisode(ep, {
+          folderId,
+          fileName,
+          accessToken: job.accessToken,
+          signal: job.abortController.signal,
+          onProgress: pct => {
+            job.episodePercent = pct;
+            job.overallPercent = Math.min(99, Math.round(((i + pct / 100) / total) * 100));
+            touch(`[${i + 1}/${total}] Tập ${epNum} (${fileName}): đang tải ngầm lên Drive (${pct}%)`);
+          }
+        });
+      } else {
+        const streamInfo = await job.resolveStreamUrl(ep);
+        if (!streamInfo?.url) {
+          throw Error(`Tập ${epNum} không có URL MP4 khả dụng để tải lên Drive`);
         }
-      });
+
+        uploaded = await streamRemoteMP4ToDrive({
+          videoUrl: streamInfo.url,
+          userAgent: streamInfo.userAgent || "okhttp/4.10.0",
+          folderId,
+          fileName,
+          accessToken: job.accessToken,
+          signal: job.abortController.signal,
+          onProgress: pct => {
+            job.episodePercent = pct;
+            job.overallPercent = Math.min(99, Math.round(((i + pct / 100) / total) * 100));
+            touch(`[${i + 1}/${total}] Tập ${epNum} (${fileName}): đang tải ngầm lên Drive (${pct}%)`);
+          }
+        });
+      }
 
       job.newlyUploadedCount++;
       job.uploadedSet.add(epNum);

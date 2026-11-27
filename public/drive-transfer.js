@@ -22,7 +22,7 @@ const quote = s => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 
 export function inferSourceById(rawId, hint = "") {
   const h = String(hint || "").trim().toLowerCase();
-  if (h === "dramabox" || h === "pinedrama") return h;
+  if (h === "dramabox" || h === "pinedrama" || h === "hongguo") return h;
   const s = String(rawId || "").trim();
   if (/^(41|42|21)\d{8,10}$/.test(s) || s.length <= 13) return "dramabox";
   return "pinedrama";
@@ -65,13 +65,36 @@ export function disconnectDrive() {
   persistToken("");
 }
 
-async function drive(path, options = {}) {
+let persistentDrive = false;
+export function isPersistentDrive() {
+  return persistentDrive;
+}
+
+export async function restorePersistentDriveToken() {
+  try {
+    const res = await fetch("/api/drive/token", { credentials: "same-origin" });
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => ({}));
+    if (data?.ok && data.accessToken) {
+      persistToken(data.accessToken);
+      persistentDrive = true;
+      await ensureRoot().catch(() => {});
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function drive(path, options = {}, retried = false) {
   const response = await fetch(DRIVE + path, {
     ...options,
     headers: { ...auth(), ...options.headers },
     redirect: "error"
   });
   if (response.status === 401) {
+    if (!retried && (await restorePersistentDriveToken())) {
+      return drive(path, options, true);
+    }
     persistToken("");
     throw Error("Phiên Google Drive đã hết hạn. Vui lòng kết nối lại Google Drive.");
   }
@@ -543,9 +566,11 @@ export async function uploadSingleEpisodeToDrive(series, episode, folderId, tota
   const source = inferSourceById(series.id, series.source || series.platform);
   onProgress(10);
   const endpoint =
-    source === "dramabox"
-      ? `/api/dramabox/series/${encodeURIComponent(series.id)}/episodes/${encodeURIComponent(episode.id || episode.number)}/drive-upload`
-      : `/api/series/${encodeURIComponent(series.id)}/episodes/${encodeURIComponent(episode.id)}/drive-upload?total=${encodeURIComponent(totalEpisodes)}`;
+    source === "hongguo"
+      ? `/api/hongguo/series/${encodeURIComponent(series.id)}/episodes/${encodeURIComponent(episode.id || episode.number)}/drive-upload`
+      : source === "dramabox"
+        ? `/api/dramabox/series/${encodeURIComponent(series.id)}/episodes/${encodeURIComponent(episode.id || episode.number)}/drive-upload`
+        : `/api/series/${encodeURIComponent(series.id)}/episodes/${encodeURIComponent(episode.id)}/drive-upload?total=${encodeURIComponent(totalEpisodes)}`;
   const res = await fetch(endpoint, {
     method: "POST",
     credentials: "same-origin",
@@ -563,7 +588,7 @@ export async function uploadSingleEpisodeToDrive(series, episode, folderId, tota
     onProgress(100);
     return { file: data.file || {}, size: data.size || 0 };
   }
-  if (res.status === 401 || res.status === 403 || res.status === 404) {
+  if (source === "hongguo" || res.status === 401 || res.status === 403 || res.status === 404) {
     const err = await res.json().catch(() => ({}));
     throw Error(err.error || "Không thể tải tập " + episode.number + " (HTTP " + res.status + ")");
   }
@@ -573,7 +598,8 @@ export async function uploadSingleEpisodeToDrive(series, episode, folderId, tota
 
 export async function fetchActiveTransferJobs(seriesId = null) {
   const qs = seriesId ? `?seriesId=${encodeURIComponent(seriesId)}` : "";
-  const res = await fetch(`/api/transfer/jobs${qs}`, { credentials: "same-origin" });
+  const headers = token ? { "x-drive-token": token } : {};
+  const res = await fetch(`/api/transfer/jobs${qs}`, { credentials: "same-origin", headers });
   if (!res.ok) return [];
   const data = await res.json().catch(() => ({}));
   return Array.isArray(data.jobs) ? data.jobs : [];
@@ -583,8 +609,8 @@ export async function cancelServerTransferJob(jobId) {
   const res = await fetch("/api/transfer/cancel", {
     method: "POST",
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jobId })
+    headers: { "Content-Type": "application/json", ...(token ? { "x-drive-token": token } : {}) },
+    body: JSON.stringify({ jobId, accessToken: token })
   });
   if (!res.ok) return null;
   const data = await res.json().catch(() => ({}));
@@ -612,7 +638,8 @@ export async function attachToBackgroundTransferJob(jobId, options = {}, onStatu
         throw Error("Đã dừng tải theo yêu cầu người dùng");
       }
       const res = await fetch(`/api/transfer/status?jobId=${encodeURIComponent(jobId)}`, {
-        credentials: "same-origin"
+        credentials: "same-origin",
+        headers: token ? { "x-drive-token": token } : {}
       });
       if (!res.ok) {
         throw Error("Không đọc được trạng thái tiến trình tải ngầm trên server");
@@ -637,7 +664,7 @@ export async function attachToBackgroundTransferJob(jobId, options = {}, onStatu
 
       if (job.status === "completed") {
         return {
-          jobId: job.id,
+          jobId: job.jobId || job.id,
           folderId: job.folderId,
           folderName: String(job.seriesId),
           folderUrl: job.folderUrl || (job.folderId ? `https://drive.google.com/drive/folders/${job.folderId}` : null),

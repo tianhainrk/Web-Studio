@@ -62,10 +62,11 @@ export async function openMovieDetail(
   movie.source = source;
   movie.platform = source;
   const isDramaBox = source === "dramabox";
-  const providerLabel = isDramaBox ? "DramaBox (DramaDownloader)" : "PineDrama";
+  const isHongguo = source === "hongguo";
+  const providerLabel = isHongguo ? "Hongguo (1080p HD)" : isDramaBox ? "DramaBox (DramaDownloader)" : "PineDrama";
 
   const heading = el("div", "detail-top");
-  const close = btn(`← Quay lại ${isDramaBox ? "DramaDownloader" : "kho phim"}`, "detail-back");
+  const close = btn(`← Quay lại ${isHongguo ? "Hongguo" : isDramaBox ? "DramaDownloader" : "kho phim"}`, "detail-back");
   close.onclick = () => {
     container.replaceChildren();
     container.classList.add("hidden");
@@ -73,7 +74,7 @@ export async function openMovieDetail(
       onBack();
       return;
     }
-    const targetSection = isDramaBox ? "#dramadownloader" : "#catalog";
+    const targetSection = isHongguo ? "#hongguo" : isDramaBox ? "#dramadownloader" : "#catalog";
     document.querySelector(targetSection)?.classList.remove("hidden");
   };
   heading.append(close);
@@ -198,9 +199,10 @@ export async function openMovieDetail(
   );
 
   const transferBtnRow = el("div", "row");
-  const startBtn = btn("Tải video trực tiếp lên Google Drive (Chạy ngầm)", "primary");
+  const startBgBtn = btn("⚡ Tải ngầm lên Drive (Tắt tab vẫn chạy)", "primary");
+  const startBtn = btn("Tải trực tiếp lên Google Drive (Mở tab)", "detail-secondary");
   const cancelBtn = btn("Dừng tải", "detail-secondary hidden");
-  transferBtnRow.append(startBtn, cancelBtn);
+  transferBtnRow.append(startBgBtn, startBtn, cancelBtn);
 
   const progress = el("p", "detail-status", "");
   const meter = el("progress", "detail-progress");
@@ -340,7 +342,7 @@ export async function openMovieDetail(
       progress.textContent = `Đang đồng bộ lại tiến trình tải ngầm đang chạy cho phim #${movie.id}...`;
 
       const result = await attachToBackgroundTransferJob(
-        runningJob.id,
+        runningJob.jobId || runningJob.id,
         { signal: abortController.signal },
         handleTransferProgress
       );
@@ -419,7 +421,7 @@ export async function openMovieDetail(
     }
   };
 
-  startBtn.onclick = async () => {
+  const runUpload = async useBackgroundServer => {
     if (busy) return;
     if (!episodes.length) {
       progress.textContent = `Danh sách tập chưa tải xong từ ${providerLabel}, vui lòng chờ hoặc thử lại.`;
@@ -430,7 +432,8 @@ export async function openMovieDetail(
       mode,
       fromEpisode: Number(fromInput.value),
       toEpisode: Number(toInput.value),
-      skipExisting: skipCheck.checked
+      skipExisting: skipCheck.checked,
+      useBackgroundServer: Boolean(useBackgroundServer)
     };
     let previewSelected;
     try {
@@ -444,6 +447,7 @@ export async function openMovieDetail(
     abortController = new AbortController();
     options.signal = abortController.signal;
     startBtn.disabled = true;
+    startBgBtn.disabled = true;
     cancelBtn.classList.remove("hidden");
     meter.hidden = false;
     meter.value = 0;
@@ -451,14 +455,15 @@ export async function openMovieDetail(
     try {
       await ensureGoogle();
       progress.textContent =
-        mode === "all"
-          ? `Đang khởi tạo tiến trình tải ngầm toàn bộ ${previewSelected.length} tập vào PineDrama-Library/${movie.id}...`
-          : `Đang khởi tạo tiến trình tải ngầm từ Tập ${options.fromEpisode} đến Tập ${options.toEpisode} (${previewSelected.length} tập) vào PineDrama-Library/${movie.id}...`;
+        (useBackgroundServer ? "⚡ Đang đưa vào Worker tải ngầm (có thể tắt tab): " : "Đang tải trực tiếp ") +
+        (mode === "all"
+          ? `toàn bộ ${previewSelected.length} tập vào PineDrama-Library/${movie.id}...`
+          : `từ Tập ${options.fromEpisode} đến Tập ${options.toEpisode} (${previewSelected.length} tập) vào PineDrama-Library/${movie.id}...`);
 
       const result = await uploadSeriesEpisodesToDrive(movie, episodes, options, handleTransferProgress);
 
-      const newlyUploaded = result.report.filter(x => !x.skipped).length;
-      const skippedCount = result.report.filter(x => x.skipped).length;
+      const newlyUploaded = (result.report || []).filter(x => !x.skipped).length || (result.uploadedEpisodes || []).length;
+      const skippedCount = (result.report || []).filter(x => x.skipped).length;
       meter.value = 100;
       progress.textContent = `Hoàn tất! Đã tải mới ${newlyUploaded} tập, bỏ qua ${skippedCount} tập đã có. Lưu tại: PineDrama-Library/${movie.id}`;
       await refreshDriveFolderState();
@@ -470,13 +475,32 @@ export async function openMovieDetail(
       busy = false;
       abortController = null;
       startBtn.disabled = false;
+      startBgBtn.disabled = false;
       cancelBtn.classList.add("hidden");
     }
   };
+  startBtn.onclick = () => runUpload(false);
+  startBgBtn.onclick = () => runUpload(true);
 
   try {
     let listing;
-    if (isDramaBox) {
+    if (isHongguo) {
+      listing = await api(`/hongguo/series/${encodeURIComponent(movie.id)}/episodes`);
+      if (listing.series) {
+        if (listing.series.title && (!movie.title || movie.title.startsWith("Phim #"))) {
+          movie.title = listing.series.title;
+          titleNode.textContent = movie.title;
+        }
+        if (listing.series.description && !movie.description) {
+          movie.description = listing.series.description;
+          description.textContent = movie.description;
+        }
+        if (listing.series.poster && !movie.poster) {
+          movie.poster = listing.series.poster;
+          posterBox.replaceWith(portraitPoster(movie));
+        }
+      }
+    } else if (isDramaBox) {
       listing = await api(`/dramabox/series/${encodeURIComponent(movie.id)}/episodes`);
       if (listing.series) {
         if (listing.series.title && (!movie.title || movie.title.startsWith("Phim #"))) {
@@ -531,11 +555,15 @@ export async function openMovieDetail(
         try {
           let streamUrl = episode.url || episode.direct_url || null;
           if (!streamUrl) {
-            const streamEndpoint = isDramaBox
-              ? `/dramabox/series/${encodeURIComponent(movie.id)}/episodes/${encodeURIComponent(episode.id || episode.number)}/stream`
-              : `/series/${encodeURIComponent(movie.id)}/episodes/${encodeURIComponent(episode.id)}/stream?total=${episodes.length}`;
-            const stream = await api(streamEndpoint);
-            streamUrl = stream.url;
+            if (isHongguo) {
+              streamUrl = `/api/hongguo/series/${encodeURIComponent(movie.id)}/episodes/${encodeURIComponent(episode.id || episode.number)}/play`;
+            } else {
+              const streamEndpoint = isDramaBox
+                ? `/dramabox/series/${encodeURIComponent(movie.id)}/episodes/${encodeURIComponent(episode.id || episode.number)}/stream`
+                : `/series/${encodeURIComponent(movie.id)}/episodes/${encodeURIComponent(episode.id)}/stream?total=${episodes.length}`;
+              const stream = await api(streamEndpoint);
+              streamUrl = stream.url;
+            }
           }
           video.src = streamUrl;
           video.load();
